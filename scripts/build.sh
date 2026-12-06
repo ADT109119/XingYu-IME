@@ -66,6 +66,7 @@ echo "=== 3. Compiling Swift App with Rust Engine ==="
 SWIFT_SOURCES=(
     swift_frontend/Sources/main.swift
     swift_frontend/Sources/AppDelegate.swift
+    swift_frontend/Sources/ModeState.swift
     swift_frontend/Sources/EngineBridge.swift
     swift_frontend/Sources/CandidateWindow.swift
     swift_frontend/Sources/InputController.swift

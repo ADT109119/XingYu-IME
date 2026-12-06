@@ -39,10 +39,15 @@ print("系統註冊狀態: \(regStatus == 0 ? "成功" : "代碼 \(regStatus)")"
 let filter = [kTISPropertyBundleID as String: "'"$BUNDLE_ID"'"] as CFDictionary
 if let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] {
     for s in list {
-        let enableStatus = TISEnableInputSource(s)
         let idPtr = TISGetInputSourceProperty(s, kTISPropertyInputSourceID)
         let id = idPtr != nil ? Unmanaged<CFString>.fromOpaque(idPtr!).takeUnretainedValue() as String : ""
-        print("已啟用輸入來源: \(id) (狀態: \(enableStatus))")
+        let enabledPtr = TISGetInputSourceProperty(s, kTISPropertyInputSourceIsEnabled)
+        let isEnabled = enabledPtr != nil && Unmanaged<CFBoolean>.fromOpaque(enabledPtr!).takeUnretainedValue() == kCFBooleanTrue
+        if isEnabled {
+            print("輸入來源已啟用: \(id)")
+        } else {
+            print("輸入來源已註冊（待於系統設定啟用）: \(id)")
+        }
     }
 }
 '
@@ -80,7 +85,7 @@ echo "啟用方式："
 echo "1. 請至 macOS「系統設定」->「鍵盤」"
 echo "2. 在「文字輸入」區域點擊「編輯 (Edit)」"
 echo "3. 點擊「+」新增輸入法，在「繁體中文」清單中即可看到「行魚輸入法」並選取「加入」"
-echo "   (若已自動啟用，右上角選單列將可直接切換至行魚輸入法)"
+echo "   (啟用行魚輸入法後，選單列會自動顯示專屬的「中 / A」狀態圖示，按一下 Shift 即可即時切換)"
 echo ""
 echo "偏好設定與自訂辭典："
 echo "- 偏好設定：切換至行魚輸入法後，按 Command + , 或點擊輸入法狀態列選單「偏好設定...」"

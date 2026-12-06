@@ -1462,6 +1462,24 @@ impl DualPathDecoder {
             "’" => &[("'", "半形"), ("”", "符")],
             "”" => &[("\"", "半形"), ("’", "符")],
             "～" => &[("~", "半形")],
+            "＠" => &[("@", "半形")],
+            "＃" => &[("#", "半形")],
+            "＄" => &[("$", "半形")],
+            "％" => &[("%", "半形")],
+            "＾" => &[("^", "半形"), ("……", "符")],
+            "……" => &[("^", "半形"), ("＾", "全形")],
+            "＆" => &[("&", "半形")],
+            "＊" => &[("*", "半形")],
+            "!" => &[("！", "全形"), ("?", "符"), ("？", "全形")],
+            "@" => &[("＠", "全形")],
+            "#" => &[("＃", "全形")],
+            "$" => &[("＄", "全形")],
+            "%" => &[("％", "全形")],
+            "^" => &[("＾", "全形"), ("……", "全形")],
+            "&" => &[("＆", "全形")],
+            "*" => &[("＊", "全形")],
+            "(" => &[("（", "全形"), ("「", "符")],
+            ")" => &[("）", "全形"), ("」", "符")],
             _ => &[],
         };
         items.iter().map(|(s, tag)| ((*s).to_string(), *tag)).collect()
@@ -1879,32 +1897,45 @@ impl DualPathDecoder {
             };
         }
 
-        // 若輸入為 >= 3 字元的純英文字母且無任何聲調、無多音節中文詞組，且未手動覆寫區段，判定為英文優先
+        // 若輸入為 >= 3 字元的純英文字母（可含尾端標點符號）且無任何聲調、無多音節中文詞組，且未手動覆寫區段，判定為英文優先
         if self.user_overrides.is_empty()
-            && self.raw_buffer.len() >= 3
-            && self.raw_buffer.chars().all(|c| c.is_ascii_alphabetic())
+            && !syllables.iter().any(|s| !s.is_punctuation && s.has_explicit_tone)
         {
-            let raw_lower = self.raw_buffer.to_ascii_lowercase();
-            let has_any_multi_phrase = (0..n).any(|i| {
-                ((i + 2)..=n.min(i + 8)).any(|j| {
-                    let zy: String = syllables[i..j]
-                        .iter()
-                        .map(|s| s.to_canonical_string())
-                        .collect();
-                    !self.chinese_lexicon.find_exact(&zy).is_empty()
-                        || !self.custom_dict.query(&zy).is_empty()
-                })
-            });
-            let is_english = !self.english_lexicon.find_exact(&raw_lower).is_empty()
-                || (n >= 2 && !self.english_lexicon.find_prefix(&raw_lower, 1).is_empty());
-            if !has_any_multi_phrase && is_english {
-                return SentenceDecodeResult {
-                    segments: Vec::new(),
-                    syllables,
-                    resolved_len: 0,
-                    cursor_syl_idx,
-                    is_valid: false,
-                };
+            let non_punct_end = syllables
+                .iter()
+                .rposition(|s| !s.is_punctuation)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if non_punct_end > 0
+                && syllables[..non_punct_end].iter().all(|s| !s.is_punctuation)
+            {
+                let core_end_byte = syllables[non_punct_end - 1].raw_end.min(self.raw_buffer.len());
+                let core_raw = &self.raw_buffer[..core_end_byte];
+                if core_raw.len() >= 3 && core_raw.chars().all(|c| c.is_ascii_alphabetic()) {
+                    let core_lower = core_raw.to_ascii_lowercase();
+                    let has_any_multi_phrase = (0..non_punct_end).any(|i| {
+                        ((i + 2)..=non_punct_end.min(i + 8)).any(|j| {
+                            let zy: String = syllables[i..j]
+                                .iter()
+                                .map(|s| s.to_canonical_string())
+                                .collect();
+                            !self.chinese_lexicon.find_exact(&zy).is_empty()
+                                || !self.custom_dict.query(&zy).is_empty()
+                        })
+                    });
+                    let is_english = !self.english_lexicon.find_exact(&core_lower).is_empty()
+                        || (non_punct_end >= 2
+                            && !self.english_lexicon.find_prefix(&core_lower, 1).is_empty());
+                    if !has_any_multi_phrase && is_english {
+                        return SentenceDecodeResult {
+                            segments: Vec::new(),
+                            syllables,
+                            resolved_len: 0,
+                            cursor_syl_idx,
+                            is_valid: false,
+                        };
+                    }
+                }
             }
         }
 
@@ -2236,13 +2267,21 @@ impl DualPathDecoder {
                         syllables.push(SyllableBucket::invalid_raw(idx, next_idx));
                     }
                 }
-                KeyMapping::English(_) | KeyMapping::Ignored => {
+                KeyMapping::English(_) => {
                     if let Some(b) = curr.take() {
                         if !b.is_empty() {
                             syllables.push(b);
                         }
                     }
-                    if !ch.is_ascii() && !ch.is_whitespace() {
+                    syllables.push(SyllableBucket::invalid_raw(idx, next_idx));
+                }
+                KeyMapping::Ignored => {
+                    if let Some(b) = curr.take() {
+                        if !b.is_empty() {
+                            syllables.push(b);
+                        }
+                    }
+                    if (!ch.is_ascii() && !ch.is_whitespace()) || ch.is_ascii_punctuation() {
                         syllables.push(SyllableBucket::punctuation(idx, next_idx));
                     } else {
                         syllables.push(SyllableBucket::invalid_raw(idx, next_idx));

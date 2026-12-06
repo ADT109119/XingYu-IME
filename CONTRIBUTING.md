@@ -44,6 +44,7 @@ IME/
 │   └── Sources/
 │       ├── main.swift          # IMKServer 啟動進入點
 │       ├── AppDelegate.swift   # 應用程式生命週期與選單設定
+│       ├── ModeState.swift     # 選單列專屬「中 / A」動態狀態圖示與全/半形切換控制
 │       ├── Bridging-Header.h   # Rust C-ABI 橋接標頭檔
 │       ├── EngineBridge.swift  # Swift 端安全封裝與 JSON Snapshot 解析
 │       ├── InputController.swift # 按鍵攔截、全形標點、組字預覽與游標區段重選

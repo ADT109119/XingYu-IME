@@ -75,7 +75,13 @@ public struct SettingsView: View {
                 .pickerStyle(.menu)
 
                 Toggle("啟用中英混打 (智慧判斷英文單字與 Tab 補字)", isOn: $settingsModel.enableMixedTyping)
+                Toggle("單按 Shift 鍵切換「中英混打 (中)」與「純英文 (A)」模式", isOn: $settingsModel.shiftToggleMode)
+                Toggle("在選單列顯示「中 / A」即時狀態圖示", isOn: $settingsModel.showMenuBarStatusIcon)
                 Toggle("按住 Shift + 英文直接輸出大寫 (不觸發選字)", isOn: $settingsModel.shiftToEnglish)
+
+                Text("提示：啟用行魚輸入法時，選單列會自動顯示「中／A」與全形狀態圖示（切回其他輸入法自動隱藏）；隨時可按 Shift + Space 切換全形／半形。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
 
             Section(header: Text("候選字顯示").font(.headline)) {

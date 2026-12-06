@@ -12,6 +12,15 @@ public class SettingsModel: ObservableObject {
     @Published public var shiftToEnglish: Bool {
         didSet { UserDefaults.standard.set(shiftToEnglish, forKey: "XingYu_ShiftDirectUppercase") }
     }
+    @Published public var shiftToggleMode: Bool {
+        didSet { UserDefaults.standard.set(shiftToggleMode, forKey: "XingYu_ShiftToggleMode") }
+    }
+    @Published public var showMenuBarStatusIcon: Bool {
+        didSet {
+            UserDefaults.standard.set(showMenuBarStatusIcon, forKey: "XingYu_ShowMenuBarStatusIcon")
+            MenuBarStatusController.shared.refreshVisibility()
+        }
+    }
     @Published public var candidateCount: Int {
         didSet { UserDefaults.standard.set(candidateCount, forKey: "XingYu_CandidateCount") }
     }
@@ -41,6 +50,8 @@ public class SettingsModel: ObservableObject {
         self.keyboardLayout = UserDefaults.standard.string(forKey: "XingYu_KeyboardLayout") ?? "dachen"
         self.enableMixedTyping = UserDefaults.standard.object(forKey: "XingYu_EnableMixedTyping") as? Bool ?? true
         self.shiftToEnglish = UserDefaults.standard.object(forKey: "XingYu_ShiftDirectUppercase") as? Bool ?? true
+        self.shiftToggleMode = UserDefaults.standard.object(forKey: "XingYu_ShiftToggleMode") as? Bool ?? true
+        self.showMenuBarStatusIcon = UserDefaults.standard.object(forKey: "XingYu_ShowMenuBarStatusIcon") as? Bool ?? true
         self.candidateCount = UserDefaults.standard.object(forKey: "XingYu_CandidateCount") as? Int ?? 9
         self.windowOrientation = UserDefaults.standard.string(forKey: "XingYu_WindowOrientation") ?? "horizontal"
 

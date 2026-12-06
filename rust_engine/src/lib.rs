@@ -1033,4 +1033,39 @@ mod tests {
         assert_eq!(rupt_snap.preedit, "rupt");
         assert_eq!(rupt_snap.english_ghost, "ure");
     }
+
+    #[test]
+    fn test_halfwidth_ascii_symbols_in_chinese_preedit() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 1. 中文組字中插入半形特殊符號（如 Shift+1 '!' 或 Shift+9/0 '()'），不得中斷或退回英文
+        for ch in "ji3rupwu0!".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "我今天!");
+        let alts = dec.get_alternatives(10);
+        assert!(alts.iter().any(|c| c.text == "！"));
+
+        // 2. 可用方向鍵回到半形符號前面正常編輯、重選
+        assert!(dec.move_cursor_left());
+        assert!(dec.move_cursor_left());
+        assert!(dec.pop_char().is_some());
+        assert_eq!(dec.get_preedit_string(), "我天!");
+
+        // 3. 混合半形括號與多個 Shift+數字 符號
+        dec.clear();
+        for ch in "ji3(cl3)@100%".chars() {
+            dec.push_char(ch);
+        }
+        let preedit = dec.get_preedit_string();
+        assert!(preedit.starts_with("我(好)@"), "unexpected preedit: {}", preedit);
+
+        // 4. 純英文加上半形符號仍維持英文路徑
+        dec.clear();
+        for ch in "hello!".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "hello!");
+    }
 }

@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon
 import InputMethodKit
 
 @objc(XingYuInputController)
@@ -19,6 +20,16 @@ public class XingYuInputController: IMKInputController {
     // 是否正處於方向鍵 / Tab 選字或轉換模式
     private var selectionMode: CandidateSelectionMode = .none
     private var isSelectingCandidate: Bool { selectionMode != .none }
+
+    // 單按 Shift 切換中英混打 / 純英文模式偵測狀態（以 modifierFlags 差值 + systemUptime 判定，相容 keyCode == 0 的 IMK 客戶端）
+    private var lastTrackedModifiers: NSEvent.ModifierFlags = []
+    private var pendingShiftTap: Bool = false
+    private var shiftDownUptime: TimeInterval = 0
+    private var shiftDownKeyCode: UInt16 = 0
+
+    private var shiftToggleModeEnabled: Bool {
+        UserDefaults.standard.object(forKey: "XingYu_ShiftToggleMode") as? Bool ?? true
+    }
 
     public override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -58,21 +69,32 @@ public class XingYuInputController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         NSLog("行魚輸入法 (XingYuIME) activateServer")
+        pendingShiftTap = false
+        lastTrackedModifiers = []
+        XingYuModeState.shared.activeController = self
+        MenuBarStatusController.shared.markActivated()
+        if XingYuModeState.shared.isEnglishMode {
+            clearCompositionState()
+        }
         super.activateServer(sender)
     }
 
     public override func deactivateServer(_ sender: Any!) {
         NSLog("行魚輸入法 (XingYuIME) deactivateServer")
+        pendingShiftTap = false
+        lastTrackedModifiers = []
         if !engine.isEmpty {
             if let client = sender as? IMKTextInput {
                 commitCurrentBuffer(client: client, bySpace: false)
             }
         }
         candidatePanel.hide()
+        MenuBarStatusController.shared.markDeactivated()
         super.deactivateServer(sender)
     }
 
     public override func commitComposition(_ sender: Any!) {
+        pendingShiftTap = false
         guard let client = sender as? IMKTextInput else { return }
         if !engine.isEmpty {
             commitCurrentBuffer(client: client, bySpace: false)
@@ -83,17 +105,192 @@ public class XingYuInputController: IMKInputController {
     public override func menu() -> NSMenu! {
         let menu = NSMenu(title: "行魚輸入法")
 
+        let zhItem = NSMenuItem(
+            title: "中英混打模式 (中) — Shift",
+            action: #selector(switchToChineseMode(_:)),
+            keyEquivalent: ""
+        )
+        zhItem.target = self
+        zhItem.state = XingYuModeState.shared.isEnglishMode ? .off : .on
+        menu.addItem(zhItem)
+
+        let enItem = NSMenuItem(
+            title: "純英文輸入模式 (A) — Shift",
+            action: #selector(switchToEnglishMode(_:)),
+            keyEquivalent: ""
+        )
+        enItem.target = self
+        enItem.state = XingYuModeState.shared.isEnglishMode ? .on : .off
+        menu.addItem(enItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let halfItem = NSMenuItem(
+            title: "半形模式 — Shift + Space",
+            action: #selector(switchToHalfwidthMode(_:)),
+            keyEquivalent: ""
+        )
+        halfItem.target = self
+        halfItem.state = XingYuModeState.shared.isFullwidthMode ? .off : .on
+        menu.addItem(halfItem)
+
+        let fullItem = NSMenuItem(
+            title: "全形模式 — Shift + Space",
+            action: #selector(switchToFullwidthMode(_:)),
+            keyEquivalent: ""
+        )
+        fullItem.target = self
+        fullItem.state = XingYuModeState.shared.isFullwidthMode ? .on : .off
+        menu.addItem(fullItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         let prefsItem = NSMenuItem(title: "偏好設定...", action: #selector(openPreferences), keyEquivalent: ",")
         prefsItem.target = self
         menu.addItem(prefsItem)
-
-        menu.addItem(NSMenuItem.separator())
 
         let aboutItem = NSMenuItem(title: "關於行魚輸入法", action: #selector(openAbout), keyEquivalent: "")
         aboutItem.target = self
         menu.addItem(aboutItem)
 
         return menu
+    }
+
+    private func resolveClient(from sender: Any?) -> IMKTextInput? {
+        if let dict = sender as? [AnyHashable: Any],
+           let client = dict[kIMKCommandClientName as String] as? IMKTextInput {
+            return client
+        }
+        return self.client()
+    }
+
+    @objc public func switchToChineseMode(_ sender: Any?) {
+        setEnglishMode(false, client: resolveClient(from: sender))
+    }
+
+    @objc public func switchToEnglishMode(_ sender: Any?) {
+        setEnglishMode(true, client: resolveClient(from: sender))
+    }
+
+    @objc public func switchToHalfwidthMode(_ sender: Any?) {
+        setFullwidthMode(false, client: resolveClient(from: sender))
+    }
+
+    @objc public func switchToFullwidthMode(_ sender: Any?) {
+        setFullwidthMode(true, client: resolveClient(from: sender))
+    }
+
+    private func clearCompositionState() {
+        engine.clear()
+        candidatePanel.hide()
+        currentCandidates.removeAll()
+        lastSnapshot = nil
+        selectedIndex = 0
+        selectionMode = .none
+    }
+
+    private func cursorAnchorPoint(client: IMKTextInput?) -> NSPoint {
+        if let client = client {
+            var cursorRect = NSRect.zero
+            let targetIndex = lastSnapshot?.cursor_utf16 ?? 0
+            client.attributes(forCharacterIndex: targetIndex, lineHeightRectangle: &cursorRect)
+            if cursorRect.origin.x == 0 && cursorRect.origin.y == 0 && targetIndex > 0 {
+                client.attributes(forCharacterIndex: 0, lineHeightRectangle: &cursorRect)
+            }
+            if cursorRect.origin.x != 0 || cursorRect.origin.y != 0 {
+                return NSPoint(x: cursorRect.origin.x, y: cursorRect.origin.y)
+            }
+        }
+        return NSEvent.mouseLocation
+    }
+
+    private func setEnglishMode(_ enabled: Bool, client: IMKTextInput?) {
+        if enabled {
+            if let client = client, !engine.isEmpty {
+                commitCurrentBuffer(client: client, bySpace: false)
+            }
+            clearCompositionState()
+        }
+
+        XingYuModeState.shared.isEnglishMode = enabled
+        MenuBarStatusController.shared.updateIcon()
+
+        let anchor = cursorAnchorPoint(client: client)
+        ModeToastPanel.shared.show(
+            label: enabled ? "A" : "中",
+            detail: enabled ? "純英文" : "中英混打",
+            near: anchor
+        )
+    }
+
+    private func setFullwidthMode(_ enabled: Bool, client: IMKTextInput?) {
+        XingYuModeState.shared.isFullwidthMode = enabled
+        MenuBarStatusController.shared.updateIcon()
+        let anchor = cursorAnchorPoint(client: client)
+        ModeToastPanel.shared.show(
+            label: enabled ? "全形" : "半形",
+            detail: enabled ? "全形符號／字元" : "半形符號",
+            near: anchor
+        )
+    }
+
+    private func handleFlagsChanged(_ event: NSEvent, client: IMKTextInput) {
+        let trackedMask: NSEvent.ModifierFlags = [.shift, .command, .option, .control]
+        let flags = event.modifierFlags
+        let currentTracked = flags.intersection(trackedMask)
+        let changed = currentTracked.symmetricDifference(lastTrackedModifiers)
+        let previousShiftDown = lastTrackedModifiers.contains(.shift)
+        let shiftDown = currentTracked.contains(.shift)
+        let hasOtherModifiers = !currentTracked.intersection([.command, .option, .control]).isEmpty
+
+        defer { lastTrackedModifiers = currentTracked }
+
+        guard shiftToggleModeEnabled else {
+            pendingShiftTap = false
+            return
+        }
+
+        // 若同時有 Cmd / Opt / Ctrl，或本次變動包含非 Shift 修飾鍵，直接取消單按判定
+        if hasOtherModifiers || !changed.subtracting(.shift).isEmpty {
+            pendingShiftTap = false
+            return
+        }
+
+        // 若 keyCode 明確回報為其他非 Shift 鍵（如 CapsLock=57, Fn=63, Cmd=54/55, Opt=58/61, Ctrl=59/62），取消判定
+        let keyCode = event.keyCode
+        if keyCode != 0 && keyCode != 56 && keyCode != 60 {
+            pendingShiftTap = false
+            return
+        }
+
+        // 若同時按下左右兩個 Shift 鍵，取消單按判定
+        let bothShiftsHeld = (flags.rawValue & 0x0006) == 0x0006
+        if bothShiftsHeld {
+            pendingShiftTap = false
+            return
+        }
+
+        if shiftDown && !previousShiftDown {
+            // Shift 剛按下（相容 keyCode == 0 與 keyCode == 56/60）
+            pendingShiftTap = true
+            shiftDownUptime = ProcessInfo.processInfo.systemUptime
+            shiftDownKeyCode = keyCode
+        } else if shiftDown && previousShiftDown {
+            // Shift 按住期間收到額外 flagsChanged：僅在明確偵測到不同非零 keyCode 時取消
+            if keyCode != 0 && shiftDownKeyCode != 0 && keyCode != shiftDownKeyCode {
+                pendingShiftTap = false
+            }
+        } else if !shiftDown && previousShiftDown {
+            // Shift 剛放開
+            let elapsed = ProcessInfo.processInfo.systemUptime - shiftDownUptime
+            let shouldToggle = pendingShiftTap && elapsed >= 0 && elapsed <= 0.8
+            pendingShiftTap = false
+            if shouldToggle {
+                setEnglishMode(!XingYuModeState.shared.isEnglishMode, client: client)
+            }
+        } else {
+            pendingShiftTap = false
+        }
     }
 
     @objc public func openPreferences() {
@@ -132,8 +329,8 @@ public class XingYuInputController: IMKInputController {
         previewSelectedCandidate(client: client)
     }
 
-    // MARK: - 全形標點符號轉換邏輯
-    private func getFullwidthPunctuation(event: NSEvent) -> String? {
+    // MARK: - 標點與特殊符號轉換邏輯（中文標點 + Shift+數字鍵 預設半形 / Shift+Space 全形切換）
+    private func getPunctuation(event: NSEvent, isFullwidth: Bool) -> String? {
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
             return nil
         }
@@ -143,6 +340,7 @@ public class XingYuInputController: IMKInputController {
         let keyCode = event.keyCode
 
         switch keyCode {
+        // 中文標準標點快捷鍵
         case 43: // , / <
             return (isShift || isControl) ? "，" : nil
         case 47: // . / >
@@ -156,36 +354,44 @@ public class XingYuInputController: IMKInputController {
                 return "、"
             }
             return isShift ? "”" : "’"
-        case 18: // 1 / !
-            return (isShift || isControl) ? "！" : nil
         case 42: // \ / |
             return isShift ? "｜" : "、"
         case 33: // [ / {
             return isShift ? "『" : "「"
         case 30: // ] / }
             return isShift ? "』" : "」"
-        case 25: // 9 / (
-            return isShift ? "（" : nil
-        case 29: // 0 / )
-            return isShift ? "）" : nil
         case 27: // - / _
             return isShift ? "——" : nil
         case 50: // ` / ~
             return isShift ? "～" : "、"
-        case 22: // 6 / ^
-            return isShift ? "……" : nil
-        case 21: // 4 / $
-            return isShift ? "＄" : nil
-        case 23: // 5 / %
-            return isShift ? "％" : nil
         case 24: // = / +
             return isShift ? "＋" : "＝"
-        case 20: // 3 / #
-            return isShift ? "＃" : nil
+
+        // Shift + 數字鍵 (1~0)：預設輸出半形特殊符號；全形模式下輸出對應全形符號
+        // （Ctrl + 1 維持輸出全形「！」，Ctrl + 6 維持輸出全形刪節號「……」）
+        case 18: // 1 / !
+            if isControl { return "！" }
+            return isShift ? (isFullwidth ? "！" : "!") : nil
         case 19: // 2 / @
-            return isShift ? "＠" : nil
+            return isShift ? (isFullwidth ? "＠" : "@") : nil
+        case 20: // 3 / #
+            return isShift ? (isFullwidth ? "＃" : "#") : nil
+        case 21: // 4 / $
+            return isShift ? (isFullwidth ? "＄" : "$") : nil
+        case 23: // 5 / %
+            return isShift ? (isFullwidth ? "％" : "%") : nil
+        case 22: // 6 / ^
+            if isControl { return "……" }
+            return isShift ? (isFullwidth ? "＾" : "^") : nil
+        case 26: // 7 / &
+            return isShift ? (isFullwidth ? "＆" : "&") : nil
         case 28: // 8 / *
-            return isShift ? "＊" : nil
+            return isShift ? (isFullwidth ? "＊" : "*") : nil
+        case 25: // 9 / (
+            return isShift ? (isFullwidth ? "（" : "(") : nil
+        case 29: // 0 / )
+            return isShift ? (isFullwidth ? "）" : ")") : nil
+
         default:
             return nil
         }
@@ -194,24 +400,65 @@ public class XingYuInputController: IMKInputController {
     // MARK: - 鍵盤按鍵事件分發
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event, let client = sender as? IMKTextInput else { return false }
+        XingYuModeState.shared.activeController = self
+
+        if event.type == .flagsChanged {
+            handleFlagsChanged(event, client: client)
+            return false
+        }
 
         if event.type != .keyDown {
             return false
         }
 
+        // 任何按鍵按下即取消先前按住 Shift 的單按模式切換判定，並同步修飾鍵狀態
+        pendingShiftTap = false
+        let mods = event.modifierFlags
+        lastTrackedModifiers = mods.intersection([.shift, .command, .option, .control])
+        let hasCmdOrOpt = mods.contains(.command) || mods.contains(.option)
+        let hasCtrl = mods.contains(.control)
+        let hasShift = mods.contains(.shift)
+
+        // Shift + Space：在任何模式下皆切換此輸入法的全形 / 半形狀態
+        if event.keyCode == 49 && hasShift && !hasCmdOrOpt && !hasCtrl {
+            setFullwidthMode(!XingYuModeState.shared.isFullwidthMode, client: client)
+            return true
+        }
+
+        // 純英文輸入模式：絕對不啟用組字緩衝區或選字視窗，維持最原始的基本輸入功能
+        if XingYuModeState.shared.isEnglishMode {
+            if !engine.isEmpty {
+                clearCompositionState()
+            }
+            if !XingYuModeState.shared.isFullwidthMode {
+                return false
+            }
+            // 全形模式下的純英文直接輸入：僅轉換單純可印 ASCII 字元並立即上屏（無緩衝、無選字）
+            if !hasCmdOrOpt && !hasCtrl,
+               let chars = event.characters,
+               chars.count == 1,
+               let scalar = chars.unicodeScalars.first,
+               scalar.value >= 0x20 && scalar.value <= 0x7E {
+                let fullwidth = XingYuModeState.toFullwidth(chars)
+                client.insertText(fullwidth as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
+                return true
+            }
+            return false
+        }
+
         // 快捷鍵 Command+, 直接開啟偏好設定
-        if event.modifierFlags.contains(.command) && event.characters == "," {
+        if mods.contains(.command) && event.characters == "," {
             openPreferences()
             return true
         }
 
         // 放行 Command / Option 系統快捷鍵
-        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) {
+        if hasCmdOrOpt {
             return false
         }
 
         // 0. 選字模式下若有多頁候選詞，允許使用 [ / ] 快速翻頁（不與大千注音衝突）
-        let hasCtrlOrShift = event.modifierFlags.contains(.control) || event.modifierFlags.contains(.shift)
+        let hasCtrlOrShift = hasCtrl || hasShift
         if !hasCtrlOrShift && isSelectingCandidate && currentCandidates.count > currentPageSize {
             if event.keyCode == 33 { // [ 上一頁
                 stepCandidatePage(-1, client: client)
@@ -223,9 +470,9 @@ public class XingYuInputController: IMKInputController {
             }
         }
 
-        // 1. 全形標點符號優先處理（含 Ctrl+' -> 「、」）
-        // 若目前正在組字暫存區中，將標點符號保留並加入暫存區（不清空緩衝），方便用方向鍵 ← / → 回到標點前面修改或重選中文字
-        if let punct = getFullwidthPunctuation(event: event) {
+        // 1. 標點與 Shift+數字鍵 特殊符號優先處理（含 Ctrl+' -> 「、」、Ctrl+1 -> 「！」）
+        // 若目前正在組字暫存區中，將符號保留並加入暫存區（不清空緩衝），方便用方向鍵 ← / → 回到符號前面修改或重選中文字
+        if let punct = getPunctuation(event: event, isFullwidth: XingYuModeState.shared.isFullwidthMode) {
             if !engine.isEmpty {
                 if isSelectingCandidate {
                     let applyOk = (selectionMode == .alternatives)
@@ -248,7 +495,7 @@ public class XingYuInputController: IMKInputController {
         }
 
         // 忽略其餘未處理的 Control 快捷鍵
-        if event.modifierFlags.contains(.control) {
+        if hasCtrl {
             return false
         }
 
@@ -322,6 +569,10 @@ public class XingYuInputController: IMKInputController {
                     return true
                 }
                 commitCurrentBuffer(client: client, bySpace: true)
+                return true
+            }
+            if XingYuModeState.shared.isFullwidthMode {
+                client.insertText("\u{3000}" as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
                 return true
             }
             return false
@@ -484,20 +735,8 @@ public class XingYuInputController: IMKInputController {
             }
         }
 
-        // B. Shift + 數字鍵 (Shift + 1~9)
-        let numberRowMap: [UInt16: Int] = [
-            18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9
-        ]
-        if event.modifierFlags.contains(.shift), let num = numberRowMap[event.keyCode], num <= pageSize {
-            let targetIndex = pageStart + num - 1
-            if targetIndex < currentCandidates.count {
-                applySelectionOrCommit(at: targetIndex, client: client, bySpace: false)
-                return true
-            }
-        }
-
-        // C. 主鍵盤數字鍵 (1-9): 僅當處於選字模式時，直接按數字鍵完成當頁選詞/重選（避免移動游標編輯時攔截注音鍵 1,2,5,8,9）
-        if !event.modifierFlags.contains(.shift) && isSelectingCandidate && firstChar.isNumber && firstChar != "0" {
+        // B. 主鍵盤數字鍵 (1-9): 僅當處於選字模式時，直接按數字鍵完成當頁選詞/重選（避免移動游標編輯時攔截注音鍵 1,2,5,8,9）
+        if !hasShift && isSelectingCandidate && firstChar.isNumber && firstChar != "0" {
             if let num = Int(String(firstChar)), num >= 1 && num <= pageSize {
                 let targetIndex = pageStart + num - 1
                 if targetIndex < currentCandidates.count {
@@ -507,13 +746,16 @@ public class XingYuInputController: IMKInputController {
             }
         }
 
-        // D. 按住 Shift + 英文字母：直接輸出純英文大寫，不開啟暫存區也不觸發任何選字
+        // C. 按住 Shift + 英文字母：直接輸出純英文大寫，不開啟暫存區也不觸發任何選字
         let directUppercaseEnabled = UserDefaults.standard.object(forKey: "XingYu_ShiftDirectUppercase") as? Bool ?? true
-        if directUppercaseEnabled && event.modifierFlags.contains(.shift) && firstChar.isASCII && firstChar.isLetter {
+        if directUppercaseEnabled && hasShift && firstChar.isASCII && firstChar.isLetter {
             if !engine.isEmpty {
                 commitCurrentBuffer(client: client, bySpace: false)
             }
-            client.insertText(String(firstChar) as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
+            let outChar = XingYuModeState.shared.isFullwidthMode
+                ? XingYuModeState.toFullwidth(String(firstChar))
+                : String(firstChar)
+            client.insertText(outChar as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
             candidatePanel.hide()
             selectionMode = .none
             selectedIndex = 0
@@ -522,13 +764,25 @@ public class XingYuInputController: IMKInputController {
 
         // 4. 若當前輸入緩衝區為空，檢查首鍵合法性
         if engine.isEmpty {
-            if !event.modifierFlags.contains(.shift) && ["3", "4", "6", "7"].contains(firstChar) {
+            if !hasShift && ["3", "4", "6", "7"].contains(firstChar) {
+                if XingYuModeState.shared.isFullwidthMode {
+                    let fw = XingYuModeState.toFullwidth(String(firstChar))
+                    client.insertText(fw as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    return true
+                }
                 return false
             }
 
             let bopomofoPunctuation: Set<Character> = [",", ".", "/", ";", "-"]
             let isValidInitialKey = firstChar.isLetter || firstChar.isNumber || bopomofoPunctuation.contains(firstChar)
             if !isValidInitialKey {
+                if XingYuModeState.shared.isFullwidthMode,
+                   let scalar = firstChar.unicodeScalars.first,
+                   scalar.value >= 0x20 && scalar.value <= 0x7E {
+                    let fw = XingYuModeState.toFullwidth(String(firstChar))
+                    client.insertText(fw as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
+                    return true
+                }
                 return false
             }
         } else {
@@ -730,9 +984,9 @@ public class XingYuInputController: IMKInputController {
                 commitText(textToInsert, learningWord: baseWord, client: client)
                 return
             }
-            // 若整句皆已解為中文詞句（或含混打結尾英文），直接送出整句組字結果；若以英文結尾且由空白鍵送出，保留空格
+            // 若整句皆已解為中文詞句（或含混打結尾英文），直接送出整句組字結果；若以英文或數字結尾且由空白鍵送出，保留空格
             if !snap.preedit.isEmpty {
-                let appendSpace = bySpace && (snap.preedit.last?.isASCII ?? false)
+                let appendSpace = bySpace && (snap.preedit.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false)
                 let outText = appendSpace ? (snap.preedit + " ") : snap.preedit
                 commitText(outText, learningWord: snap.preedit, client: client)
                 return
@@ -757,7 +1011,8 @@ public class XingYuInputController: IMKInputController {
 
     private func commitText(_ text: String, learningWord: String? = nil, client: IMKTextInput) {
         engine.commit(text: learningWord ?? text)
-        client.insertText(text as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
+        let outputText = XingYuModeState.shared.isFullwidthMode ? XingYuModeState.toFullwidth(text) : text
+        client.insertText(outputText as NSString, replacementRange: NSRange(location: NSNotFound, length: 0))
         candidatePanel.hide()
         currentCandidates.removeAll()
         lastSnapshot = nil
