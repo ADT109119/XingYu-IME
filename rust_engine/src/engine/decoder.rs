@@ -1,3 +1,4 @@
+use crate::engine::mixed_lang;
 use crate::engine::user_db::UserAdaptiveDb;
 use crate::keyboard::layout::{KeyMapping, KeyboardLayout, Tone, ZhuyinSymbol};
 use crate::keyboard::{create_layout, LayoutType};
@@ -183,6 +184,7 @@ struct SentenceDecodeResult {
     resolved_len: usize,
     cursor_syl_idx: Option<usize>,
     is_valid: bool,
+    has_english_tail: bool,
 }
 
 fn can_initial_stand_alone(sym: ZhuyinSymbol) -> bool {
@@ -711,6 +713,7 @@ impl DualPathDecoder {
         };
 
         let should_space_act_as_tone = decoded.is_valid
+            && !decoded.has_english_tail
             && !has_uppercase
             && !top_is_english
             && active_syl_for_space
@@ -823,6 +826,9 @@ impl DualPathDecoder {
         }
 
         let token_lower = token.to_ascii_lowercase();
+        if token_lower.len() == 2 && mixed_lang::is_common_short_english(&token_lower) {
+            return None;
+        }
         let prev_word = self.last_committed_word.as_deref();
         let exact_score = self
             .custom_dict
@@ -1166,10 +1172,84 @@ impl DualPathDecoder {
             }
         }
 
-        // 4. 保底原始英文字串
+        // 3B. 中英雙軌並存保底：單音節合法中文組字時，若原按鍵本身為常見短英文／單字母（如 i / a / up / ai / ui），
+        //     將 `[英]` 選項保底呈現於第 1 頁（不搶佔前 3 名常用中文），方便一鍵反悔切換
+        if decoded.is_valid
+            && !has_uppercase
+            && target_end > target_start
+            && target_end - target_start == 1
+        {
+            let syl = &decoded.syllables[target_start];
+            let raw_slice = &self.raw_buffer
+                [syl.raw_start.min(self.raw_buffer.len())..syl.raw_end.min(self.raw_buffer.len())];
+            let raw_key = raw_slice.trim_end_matches(' ');
+            let raw_key_lower = raw_key.to_ascii_lowercase();
+            if mixed_lang::is_dual_track_english_word(&raw_key_lower, &self.english_lexicon) {
+                let mut zh_scores: Vec<f64> = candidates
+                    .iter()
+                    .filter(|c| c.candidate_type == CandidateType::Chinese)
+                    .map(|c| c.score)
+                    .collect();
+                zh_scores.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                let dual_score = if zh_scores.is_empty() {
+                    3400.0
+                } else {
+                    let anchor_idx = 2.min(zh_scores.len() - 1);
+                    (zh_scores[anchor_idx] - 10.0).max(3300.0)
+                };
+
+                let (sp_start, sp_end) = if decoded.syllables.len() > 1 {
+                    (target_start, target_end)
+                } else {
+                    (0, 0)
+                };
+
+                if let Some(existing) = candidates
+                    .iter_mut()
+                    .find(|c| c.candidate_type == CandidateType::English && c.text == raw_key)
+                {
+                    if dual_score > existing.score {
+                        existing.score = dual_score;
+                    }
+                    existing.span_start = sp_start;
+                    existing.span_end = sp_end;
+                } else {
+                    candidates.push(Candidate::new(
+                        raw_key.to_string(),
+                        dual_score,
+                        CandidateType::English,
+                        Some("英".to_string()),
+                        sp_start,
+                        sp_end,
+                    ));
+                }
+            }
+        }
+
+        // 4. 保底原始英文字串（以及單字母 'a' 的 [注] ㄇ 雙軌選項，置於精確 'a' 之後、長單字前綴之前）
+        if !decoded.is_valid
+            && !has_uppercase
+            && raw_lower == "a"
+            && !candidates.iter().any(|c| c.text == "ㄇ")
+        {
+            candidates.push(Candidate::new(
+                "ㄇ".to_string(),
+                4500.0,
+                CandidateType::Chinese,
+                Some("注".to_string()),
+                0,
+                0,
+            ));
+        }
+
         if !candidates.iter().any(|c| c.text == self.raw_buffer) {
             let fallback_score = if has_uppercase {
                 5000.0
+            } else if !decoded.is_valid
+                && (mixed_lang::is_common_short_english(&raw_lower)
+                    || mixed_lang::is_context_ambiguous_short_english(&raw_lower))
+            {
+                4500.0
             } else if !decoded.is_valid {
                 800.0
             } else {
@@ -1805,6 +1885,24 @@ impl DualPathDecoder {
         self.clear();
     }
 
+    fn is_raw_slice_canonical_zhuyin_order(&self, raw: &str) -> bool {
+        let mut last_rank = 0u8;
+        for ch in raw.chars() {
+            let rank = match self.layout.map_key(ch) {
+                KeyMapping::Zhuyin(sym) if sym.is_initial() => 1,
+                KeyMapping::Zhuyin(sym) if sym.is_medial() => 2,
+                KeyMapping::Zhuyin(sym) if sym.is_final() => 3,
+                KeyMapping::Tone(_) => 4,
+                _ => return false,
+            };
+            if rank <= last_rank {
+                return false;
+            }
+            last_rank = rank;
+        }
+        true
+    }
+
     fn prefix_ends_with_phrase(&self, syls: &[SyllableBucket]) -> bool {
         let n = syls.len();
         if n < 2 {
@@ -1894,10 +1992,12 @@ impl DualPathDecoder {
                 resolved_len: 0,
                 cursor_syl_idx,
                 is_valid,
+                has_english_tail: false,
             };
         }
 
-        // 若輸入為 >= 3 字元的純英文字母（可含尾端標點符號）且無任何聲調、無多音節中文詞組，且未手動覆寫區段，判定為英文優先
+        // 若輸入為純英文字母（可含尾端標點符號）且無任何聲調、無多音節中文詞組，且未手動覆寫區段，
+        // 交由 mixed_lang 綜合短英文詞表、一聲詞頻與語境慣性判斷是否英文優先
         if self.user_overrides.is_empty()
             && !syllables.iter().any(|s| !s.is_punctuation && s.has_explicit_tone)
         {
@@ -1911,28 +2011,64 @@ impl DualPathDecoder {
             {
                 let core_end_byte = syllables[non_punct_end - 1].raw_end.min(self.raw_buffer.len());
                 let core_raw = &self.raw_buffer[..core_end_byte];
-                if core_raw.len() >= 3 && core_raw.chars().all(|c| c.is_ascii_alphabetic()) {
+                if !core_raw.is_empty() && core_raw.chars().all(|c| c.is_ascii_alphabetic()) {
                     let core_lower = core_raw.to_ascii_lowercase();
+                    let is_strong_en = mixed_lang::is_high_freq_or_known_short_english(
+                        &core_lower,
+                        &self.english_lexicon,
+                    );
                     let has_any_multi_phrase = (0..non_punct_end).any(|i| {
                         ((i + 2)..=non_punct_end.min(i + 8)).any(|j| {
                             let zy: String = syllables[i..j]
                                 .iter()
                                 .map(|s| s.to_canonical_string())
                                 .collect();
-                            !self.chinese_lexicon.find_exact(&zy).is_empty()
-                                || !self.custom_dict.query(&zy).is_empty()
+                            if !self.custom_dict.query(&zy).is_empty() {
+                                return true;
+                            }
+                            let Some((_, top_score)) =
+                                self.chinese_lexicon.find_exact(&zy).into_iter().next()
+                            else {
+                                return false;
+                            };
+                            if !is_strong_en {
+                                return true;
+                            }
+                            // 對高頻精確英文（如 run/key/len）或常見縮寫：僅當該中文詞組每個音節皆為正序輸入且屬常用詞頻，才壓過英文
+                            let all_canonical = syllables[i..j].iter().all(|s| {
+                                let raw_s = &self.raw_buffer[s.raw_start.min(self.raw_buffer.len())
+                                    ..s.raw_end.min(self.raw_buffer.len())];
+                                self.is_raw_slice_canonical_zhuyin_order(raw_s)
+                            });
+                            all_canonical
+                                && top_score >= mixed_lang::STRONG_CHINESE_PHRASE_BLOCK_THRESHOLD
                         })
                     });
-                    let is_english = !self.english_lexicon.find_exact(&core_lower).is_empty()
-                        || (non_punct_end >= 2
-                            && !self.english_lexicon.find_prefix(&core_lower, 1).is_empty());
-                    if !has_any_multi_phrase && is_english {
+                    let (single_zy, single_canonical) = if non_punct_end == 1 {
+                        (
+                            Some(syllables[0].to_canonical_string()),
+                            self.is_raw_slice_canonical_zhuyin_order(core_raw),
+                        )
+                    } else {
+                        (None, true)
+                    };
+                    if mixed_lang::should_prefer_english_whole(
+                        &core_lower,
+                        non_punct_end,
+                        single_zy.as_deref(),
+                        single_canonical,
+                        has_any_multi_phrase,
+                        &self.english_lexicon,
+                        &self.chinese_lexicon,
+                        &self.custom_dict,
+                    ) {
                         return SentenceDecodeResult {
                             segments: Vec::new(),
                             syllables,
                             resolved_len: 0,
                             cursor_syl_idx,
                             is_valid: false,
+                            has_english_tail: false,
                         };
                     }
                 }
@@ -1961,7 +2097,7 @@ impl DualPathDecoder {
             None
         };
 
-        // 檢查是否處於「中英混打句尾英文」：最後一個明確聲調/覆寫之後是 >= 3 字元的純英文字母、無任何多音節中文詞組且命中英文詞庫
+        // 檢查是否處於「中英混打句尾英文」：最後一個明確聲調/覆寫之後是 >= 2 字元的純英文字母、無任何多音節中文詞組且命中英文判定
         let mixed_english_tail_syl = if cursor_syl_idx.is_none() && n >= 2 {
             let last_boundary = (0..n)
                 .rev()
@@ -1976,9 +2112,14 @@ impl DualPathDecoder {
                 let tail_raw = &self.raw_buffer[tail_start_byte..];
                 let has_ov_in_tail = self.user_overrides.iter().any(|(_, e, _)| *e > last_boundary);
                 if !has_ov_in_tail
-                    && tail_raw.len() >= 3
+                    && tail_raw.len() >= 2
                     && tail_raw.chars().all(|c| c.is_ascii_alphabetic())
                 {
+                    let tail_lower = tail_raw.to_ascii_lowercase();
+                    let tail_is_strong_en = mixed_lang::is_high_freq_or_known_short_english(
+                        &tail_lower,
+                        &self.english_lexicon,
+                    );
                     let tail_has_multi_phrase = (last_boundary..n).any(|i| {
                         ((i + 2)..=n.min(i + 8)).any(|j| {
                             syllables[i..j].iter().all(|s| s.is_valid) && {
@@ -1986,18 +2127,84 @@ impl DualPathDecoder {
                                     .iter()
                                     .map(|s| s.to_canonical_string())
                                     .collect();
-                                !self.chinese_lexicon.find_exact(&zy).is_empty()
-                                    || !self.custom_dict.query(&zy).is_empty()
+                                if !self.custom_dict.query(&zy).is_empty() {
+                                    return true;
+                                }
+                                let Some((_, top_score)) =
+                                    self.chinese_lexicon.find_exact(&zy).into_iter().next()
+                                else {
+                                    return false;
+                                };
+                                if !tail_is_strong_en {
+                                    return true;
+                                }
+                                let all_canonical = syllables[i..j].iter().all(|s| {
+                                    let raw_s = &self.raw_buffer[s
+                                        .raw_start
+                                        .min(self.raw_buffer.len())
+                                        ..s.raw_end.min(self.raw_buffer.len())];
+                                    self.is_raw_slice_canonical_zhuyin_order(raw_s)
+                                });
+                                all_canonical
+                                    && top_score
+                                        >= mixed_lang::STRONG_CHINESE_PHRASE_BLOCK_THRESHOLD
                             }
                         })
                     });
-                    let tail_lower = tail_raw.to_ascii_lowercase();
                     let tail_syl_count = n - last_boundary;
-                    let tail_is_english = !self.english_lexicon.find_exact(&tail_lower).is_empty()
-                        || (tail_syl_count >= 2
-                            && !self.english_lexicon.find_prefix(&tail_lower, 1).is_empty());
-                    if !tail_has_multi_phrase && tail_is_english {
-                        Some(last_boundary)
+                    let tail_has_invalid_zhuyin = syllables[last_boundary..n]
+                        .iter()
+                        .any(|s| !s.is_valid && !s.is_punctuation);
+                    let (tail_single_zy, tail_single_canonical) = if tail_syl_count == 1 {
+                        (
+                            Some(syllables[last_boundary].to_canonical_string()),
+                            self.is_raw_slice_canonical_zhuyin_order(tail_raw),
+                        )
+                    } else {
+                        (None, true)
+                    };
+                    if mixed_lang::should_prefer_english_tail(
+                        &tail_lower,
+                        tail_syl_count,
+                        tail_single_zy.as_deref(),
+                        tail_single_canonical,
+                        tail_has_multi_phrase,
+                        tail_has_invalid_zhuyin,
+                        &self.english_lexicon,
+                        &self.chinese_lexicon,
+                        &self.custom_dict,
+                    ) {
+                        // 回溯重判（Retrospective Re-decode）：
+                        // 若英文句尾緊接在「空白結尾的短英文音節」之後（例如 "i think"、"i am"、"a book"、"up to"、"ai model"），
+                        // 將前面尚未上屏且未被手動鎖定的空白結尾英文詞一併翻回英文，避免出現「喔think」「ㄇbook」
+                        let mut eng_start = last_boundary;
+                        while eng_start > 0 {
+                            let prev_idx = eng_start - 1;
+                            let prev_overridden = self
+                                .user_overrides
+                                .iter()
+                                .any(|(s, e, _)| prev_idx >= *s && prev_idx < *e);
+                            if prev_overridden {
+                                break;
+                            }
+                            let prev_syl = &syllables[prev_idx];
+                            let prev_raw = &self.raw_buffer
+                                [prev_syl.raw_start.min(self.raw_buffer.len())
+                                    ..prev_syl.raw_end.min(self.raw_buffer.len())];
+                            if !prev_raw.ends_with(' ') {
+                                break;
+                            }
+                            let prev_word_lower = prev_raw.trim_end_matches(' ').to_ascii_lowercase();
+                            if mixed_lang::is_retrospective_english_prefix_word(
+                                &prev_word_lower,
+                                &self.english_lexicon,
+                            ) {
+                                eng_start = prev_idx;
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(eng_start)
                     } else {
                         None
                     }
@@ -2010,6 +2217,18 @@ impl DualPathDecoder {
         } else {
             None
         };
+
+        // 若回溯重判將整段緩衝區翻回英文短語（例如 "i think" / "a book" / "up to"），直接以純英文路徑返回
+        if mixed_english_tail_syl == Some(0) {
+            return SentenceDecodeResult {
+                segments: Vec::new(),
+                syllables,
+                resolved_len: 0,
+                cursor_syl_idx,
+                is_valid: false,
+                has_english_tail: true,
+            };
+        }
 
         // 計算應轉換為中文的已結算音節長度 resolved_len：
         let last_has_tone = syllables[n - 1].has_explicit_tone;
@@ -2043,6 +2262,7 @@ impl DualPathDecoder {
                 resolved_len: 0,
                 cursor_syl_idx,
                 is_valid,
+                has_english_tail: mixed_english_tail_syl.is_some(),
             };
         }
 
@@ -2142,6 +2362,7 @@ impl DualPathDecoder {
             resolved_len,
             cursor_syl_idx,
             is_valid,
+            has_english_tail: mixed_english_tail_syl.is_some(),
         }
     }
 
@@ -2210,6 +2431,24 @@ impl DualPathDecoder {
     }
 
     /// 智慧注音解析與華語音韻合法性檢查（支援單音節內順序容錯、英數排除、以及長句後段錯字隔離）
+    fn has_any_tone_in_lexicon(&self, base_zhuyin: &str) -> bool {
+        if base_zhuyin.is_empty() {
+            return false;
+        }
+        if !self.chinese_lexicon.find_exact(base_zhuyin).is_empty() {
+            return true;
+        }
+        for tone_mark in ["ˊ", "ˇ", "ˋ", "˙"] {
+            let mut key = String::with_capacity(base_zhuyin.len() + tone_mark.len());
+            key.push_str(base_zhuyin);
+            key.push_str(tone_mark);
+            if !self.chinese_lexicon.find_exact(&key).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
     fn parse_zhuyin_segments(&self, input: &str) -> (Vec<SyllableBucket>, bool) {
         if input.is_empty() || input.chars().next().map_or(false, |c| c.is_uppercase()) {
             return (Vec::new(), false);
@@ -2220,12 +2459,36 @@ impl DualPathDecoder {
 
         for (idx, ch) in input.char_indices() {
             let next_idx = idx + ch.len_utf8();
+            let next_ch = input[next_idx..].chars().next();
             match self.layout.map_key(ch) {
                 KeyMapping::Zhuyin(sym) => {
                     if sym.is_initial() {
                         if let Some(ref b) = curr {
                             if b.initial.is_some() {
                                 syllables.push(curr.take().unwrap());
+                            } else if b.medial.is_some() || b.final_sym.is_some() {
+                                // 倒序容錯保護：若下一鍵為介音／韻母（明顯是新音節開頭，如 i18 = 喔八、i2jo4 = 喔對），
+                                // 或合併後並非合法國語音節（如 i2 = ㄉㄛ），立即切開新音節，不誤併進前一個一聲字
+                                let next_starts_new_syl = next_ch.map_or(false, |nc| {
+                                    matches!(
+                                        self.layout.map_key(nc),
+                                        KeyMapping::Zhuyin(ns) if ns.is_medial() || ns.is_final()
+                                    )
+                                });
+                                let mut merged = String::new();
+                                merged.push(sym.as_char());
+                                if let Some(m) = b.medial {
+                                    merged.push(m.as_char());
+                                }
+                                if let Some(f) = b.final_sym {
+                                    merged.push(f.as_char());
+                                }
+                                if next_starts_new_syl
+                                    || (!ch.is_ascii_alphabetic()
+                                        && !self.has_any_tone_in_lexicon(&merged))
+                                {
+                                    syllables.push(curr.take().unwrap());
+                                }
                             }
                         }
                         let bucket = curr.get_or_insert_with(|| SyllableBucket::new(idx));
@@ -2233,8 +2496,25 @@ impl DualPathDecoder {
                         bucket.raw_end = next_idx;
                     } else if sym.is_medial() {
                         if let Some(ref b) = curr {
-                            // 若該音節已有介音，或同時已具備聲母與韻母（如 w8u = 他一），開新音節
-                            if b.medial.is_some() || (b.initial.is_some() && b.final_sym.is_some()) {
+                            // 若該音節已有介音，或同時已具備聲母與韻母（如 w8u = 他一），開新音節；
+                            // 若僅有韻母（如 i + j），僅在合併為合法國語音節且下一鍵非韻母時才倒序合併
+                            let should_split = b.medial.is_some()
+                                || (b.initial.is_some() && b.final_sym.is_some())
+                                || (b.initial.is_none() && b.final_sym.is_some() && {
+                                    let next_is_final = next_ch.map_or(false, |nc| {
+                                        matches!(
+                                            self.layout.map_key(nc),
+                                            KeyMapping::Zhuyin(ns) if ns.is_final()
+                                        )
+                                    });
+                                    let mut merged = String::new();
+                                    merged.push(sym.as_char());
+                                    if let Some(f) = b.final_sym {
+                                        merged.push(f.as_char());
+                                    }
+                                    next_is_final || !self.has_any_tone_in_lexicon(&merged)
+                                });
+                            if should_split {
                                 syllables.push(curr.take().unwrap());
                             }
                         }
