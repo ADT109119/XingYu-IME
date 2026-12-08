@@ -48,6 +48,23 @@ public struct CompositionSnapshot: Codable {
     public let candidates: [CandidateItem]
 }
 
+public enum FirstToneMode: UInt8 {
+    case smart = 0
+    case strict = 1
+    case autoOmit = 2
+
+    public init(settingValue: String) {
+        switch settingValue {
+        case "strict":
+            self = .strict
+        case "auto_omit":
+            self = .autoOmit
+        default:
+            self = .smart
+        }
+    }
+}
+
 public class SmartEngine {
     private var handle: SmartEngineHandle?
 
@@ -225,6 +242,16 @@ public class SmartEngine {
     public func deleteLearnedBigram(prevWord: String, nextWord: String) -> Bool {
         guard let handle = handle else { return false }
         return smart_ime_delete_learned_bigram(handle, prevWord, nextWord)
+    }
+
+    public func setMixedTypingEnabled(_ enabled: Bool) {
+        guard let handle = handle else { return }
+        smart_ime_set_mixed_typing_enabled(handle, enabled)
+    }
+
+    public func setFirstToneMode(_ mode: FirstToneMode) {
+        guard let handle = handle else { return }
+        smart_ime_set_first_tone_mode(handle, mode.rawValue)
     }
 
     public func clearLearningDb() -> Bool {

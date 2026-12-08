@@ -27,6 +27,22 @@ public class XingYuInputController: IMKInputController {
     private var shiftDownUptime: TimeInterval = 0
     private var shiftDownKeyCode: UInt16 = 0
 
+    private var lastSyncedMixedTyping: Bool?
+    private var lastSyncedFirstToneMode: String?
+
+    private func syncEngineSettings() {
+        let mixed = UserDefaults.standard.object(forKey: "XingYu_EnableMixedTyping") as? Bool ?? true
+        if lastSyncedMixedTyping != mixed {
+            engine.setMixedTypingEnabled(mixed)
+            lastSyncedMixedTyping = mixed
+        }
+        let modeStr = UserDefaults.standard.string(forKey: "XingYu_FirstToneMode") ?? "smart"
+        if lastSyncedFirstToneMode != modeStr {
+            engine.setFirstToneMode(FirstToneMode(settingValue: modeStr))
+            lastSyncedFirstToneMode = modeStr
+        }
+    }
+
     private var shiftToggleModeEnabled: Bool {
         UserDefaults.standard.object(forKey: "XingYu_ShiftToggleMode") as? Bool ?? true
     }
@@ -58,6 +74,7 @@ public class XingYuInputController: IMKInputController {
         self.engine = SmartEngine(userDbPath: dbPath, customDictPath: dictPath)
         self.candidatePanel = CandidatePanel()
         super.init(server: server, delegate: delegate, client: inputClient)
+        syncEngineSettings()
         NSLog("行魚輸入法 (XingYuIME) XingYuInputController 初始化成功")
     }
 
@@ -72,6 +89,7 @@ public class XingYuInputController: IMKInputController {
         pendingShiftTap = false
         lastTrackedModifiers = []
         XingYuModeState.shared.activeController = self
+        syncEngineSettings()
         MenuBarStatusController.shared.markActivated()
         if XingYuModeState.shared.isEnglishMode {
             clearCompositionState()
@@ -410,6 +428,7 @@ public class XingYuInputController: IMKInputController {
         if event.type != .keyDown {
             return false
         }
+        syncEngineSettings()
 
         // 任何按鍵按下即取消先前按住 Shift 的單按模式切換判定，並同步修飾鍵狀態
         pendingShiftTap = false

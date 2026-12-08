@@ -43,6 +43,9 @@ bool smart_ime_delete_learned_unigram(SmartEngineHandle engine, const char* word
 bool smart_ime_delete_learned_bigram(SmartEngineHandle engine, const char* prev_word, const char* next_word);
 bool smart_ime_clear_learning_db(SmartEngineHandle engine);
 
+void smart_ime_set_mixed_typing_enabled(SmartEngineHandle engine, bool enabled);
+void smart_ime_set_first_tone_mode(SmartEngineHandle engine, uint8_t mode);
+
 void smart_ime_free_string(char* s);
 
 #ifdef __cplusplus

@@ -7,7 +7,16 @@ public class SettingsModel: ObservableObject {
         didSet { UserDefaults.standard.set(keyboardLayout, forKey: "XingYu_KeyboardLayout") }
     }
     @Published public var enableMixedTyping: Bool {
-        didSet { UserDefaults.standard.set(enableMixedTyping, forKey: "XingYu_EnableMixedTyping") }
+        didSet {
+            UserDefaults.standard.set(enableMixedTyping, forKey: "XingYu_EnableMixedTyping")
+            engine?.setMixedTypingEnabled(enableMixedTyping)
+        }
+    }
+    @Published public var firstToneMode: String {
+        didSet {
+            UserDefaults.standard.set(firstToneMode, forKey: "XingYu_FirstToneMode")
+            engine?.setFirstToneMode(FirstToneMode(settingValue: firstToneMode))
+        }
     }
     @Published public var shiftToEnglish: Bool {
         didSet { UserDefaults.standard.set(shiftToEnglish, forKey: "XingYu_ShiftDirectUppercase") }
@@ -49,6 +58,7 @@ public class SettingsModel: ObservableObject {
 
         self.keyboardLayout = UserDefaults.standard.string(forKey: "XingYu_KeyboardLayout") ?? "dachen"
         self.enableMixedTyping = UserDefaults.standard.object(forKey: "XingYu_EnableMixedTyping") as? Bool ?? true
+        self.firstToneMode = UserDefaults.standard.string(forKey: "XingYu_FirstToneMode") ?? "smart"
         self.shiftToEnglish = UserDefaults.standard.object(forKey: "XingYu_ShiftDirectUppercase") as? Bool ?? true
         self.shiftToggleMode = UserDefaults.standard.object(forKey: "XingYu_ShiftToggleMode") as? Bool ?? true
         self.showMenuBarStatusIcon = UserDefaults.standard.object(forKey: "XingYu_ShowMenuBarStatusIcon") as? Bool ?? true
