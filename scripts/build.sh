@@ -63,6 +63,35 @@ cp swift_frontend/Resources/XingYuTemplate.tiff "$RESOURCES_DIR/"
 cp swift_frontend/Resources/AppIcon.icns "$RESOURCES_DIR/"
 
 echo "=== 3. Compiling Swift App with Rust Engine ==="
+SWIFT_SDK_ARGS=()
+if [ -z "${SDKROOT:-}" ]; then
+    DEFAULT_SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+    DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+    # macOS 27+ Command Line Tools SDK declares SwiftUI @State via SwiftUIMacros without bundling the plugin;
+    # fall back to the newest compatible sibling SDK when building with CLT-only toolchains.
+    if [ -n "$DEFAULT_SDK" ] && [[ "$DEV_DIR" == */CommandLineTools* ]]; then
+        DEFAULT_IFACE="$DEFAULT_SDK/System/Library/Frameworks/SwiftUICore.framework/Versions/A/Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface"
+        if [ -f "$DEFAULT_IFACE" ] && grep -q "StateMacro" "$DEFAULT_IFACE" 2>/dev/null; then
+            if [ ! -e "$DEV_DIR/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+                SDK_PARENT="$(dirname "$DEFAULT_SDK")"
+                FALLBACK_SDK=""
+                for candidate in $(ls -d "$SDK_PARENT"/MacOSX[0-9]*.sdk 2>/dev/null | sort -Vr); do
+                    [ -L "$candidate" ] && continue
+                    cand_iface="$candidate/System/Library/Frameworks/SwiftUICore.framework/Versions/A/Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface"
+                    if [ ! -f "$cand_iface" ] || ! grep -q "StateMacro" "$cand_iface" 2>/dev/null; then
+                        FALLBACK_SDK="$candidate"
+                        break
+                    fi
+                done
+                if [ -n "$FALLBACK_SDK" ]; then
+                    echo "-> CLT default SDK requires SwiftUIMacros plugin; using compatible SDK: $FALLBACK_SDK"
+                    SWIFT_SDK_ARGS=(-sdk "$FALLBACK_SDK")
+                fi
+            fi
+        fi
+    fi
+fi
+
 SWIFT_SOURCES=(
     swift_frontend/Sources/main.swift
     swift_frontend/Sources/AppDelegate.swift
@@ -82,6 +111,7 @@ for arch in "${ARCHS[@]}"; do
     echo "-> swiftc -target ${arch}-apple-macos${MACOSX_DEPLOYMENT_TARGET}"
     swiftc \
         -O \
+        "${SWIFT_SDK_ARGS[@]}" \
         -target "${arch}-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
         -import-objc-header swift_frontend/Sources/Bridging-Header.h \
         -I rust_engine/include \
@@ -103,6 +133,7 @@ else
 fi
 
 echo "=== 4. Code Signing Bundle (Ad-hoc) ==="
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 codesign -s - --deep --force "$APP_BUNDLE"
 
 echo "=== Build Complete! Bundle located at: $DIR/$APP_BUNDLE ==="
