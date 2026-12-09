@@ -952,8 +952,12 @@ impl DualPathDecoder {
             let syllables = &decoded.syllables;
             let max_end = syllables.len();
 
-            // 1A. 若為單一詞彙或鎖定目標區段（且非標點符號），優先列出目標區段精確匹配詞條
-            let target_all_valid = target_end > target_start
+            // 1A. 若為單一詞彙或鎖定目標區段（且非標點符號、非中英混打句尾英文），優先列出目標區段精確匹配詞條
+            let is_mixed_english_tail = decoded.has_english_tail
+                && target_end > target_start
+                && target_start >= decoded.resolved_len;
+            let target_all_valid = !is_mixed_english_tail
+                && target_end > target_start
                 && syllables[target_start..target_end]
                     .iter()
                     .all(|s| s.is_valid && !s.is_punctuation);
@@ -1134,6 +1138,102 @@ impl DualPathDecoder {
                     }
                 }
             }
+
+            // 1D. 中英混打句尾英文候選（例如「我想吃pizza」、「這是app」、「我i think」）：
+            //     針對句尾英文區段產生帶 (target_start, target_end) 的英文原詞、大小寫變體與詞庫補全候選，
+            //     取代將整串原始按鍵（如 "ji3vu;3t pizza"）傾倒在候選窗的行為
+            if is_mixed_english_tail {
+                let tail_start_b = syllables[target_start].raw_start.min(self.raw_buffer.len());
+                let tail_end_b = syllables[target_end - 1].raw_end.min(self.raw_buffer.len());
+                let tail_raw = self.raw_buffer.get(tail_start_b..tail_end_b).unwrap_or("");
+                if !tail_raw.is_empty() {
+                    let (prefix_part, active_tok) = match tail_raw.rfind(' ') {
+                        Some(pos) => (&tail_raw[..=pos], &tail_raw[pos + 1..]),
+                        None => ("", tail_raw),
+                    };
+                    let active_lower = active_tok.to_ascii_lowercase();
+
+                    // 自訂辭典英文鍵值匹配
+                    for (word, score) in self.custom_dict.query(&active_lower) {
+                        let text = format!("{}{}", prefix_part, word);
+                        if !candidates.iter().any(|c| c.text == text) {
+                            candidates.push(Candidate::new(
+                                text,
+                                score + 10_000.0,
+                                CandidateType::Custom,
+                                Some("自訂".to_string()),
+                                target_start,
+                                target_end,
+                            ));
+                        }
+                    }
+
+                    // 句尾英文原文置頂（與目前行內組字一致）
+                    if !candidates.iter().any(|c| c.text == tail_raw) {
+                        candidates.push(Candidate::new(
+                            tail_raw.to_string(),
+                            9000.0,
+                            CandidateType::English,
+                            Some("英".to_string()),
+                            target_start,
+                            target_end,
+                        ));
+                    }
+
+                    // 大小寫變體（首字大寫優先於補全詞，全大寫接於常見補全之後）
+                    if active_tok.chars().all(|c| c.is_ascii_alphabetic()) {
+                        let title_variant = if prefix_part.is_empty() {
+                            Self::to_title_case(active_tok)
+                        } else {
+                            let cap_prefix = Self::to_title_case(prefix_part);
+                            format!("{}{}", cap_prefix, active_tok)
+                        };
+                        if !candidates.iter().any(|c| c.text == title_variant) {
+                            candidates.push(Candidate::new(
+                                title_variant,
+                                8500.0,
+                                CandidateType::English,
+                                Some("英".to_string()),
+                                target_start,
+                                target_end,
+                            ));
+                        }
+
+                        if prefix_part.is_empty() {
+                            let upper_variant = active_tok.to_ascii_uppercase();
+                            if !candidates.iter().any(|c| c.text == upper_variant) {
+                                candidates.push(Candidate::new(
+                                    upper_variant,
+                                    4900.0,
+                                    CandidateType::English,
+                                    Some("英".to_string()),
+                                    target_start,
+                                    target_end,
+                                ));
+                            }
+                        }
+                    }
+
+                    // 英文詞庫前綴補全（如 pizza -> pizzas / pizzeria；app -> apple / application）
+                    for (word, base_score) in self.english_lexicon.find_prefix(&active_lower, limit) {
+                        if word.eq_ignore_ascii_case(active_tok) {
+                            continue;
+                        }
+                        let text = format!("{}{}", prefix_part, word);
+                        if !candidates.iter().any(|c| c.text == text) {
+                            let adaptive = self.user_db.get_adaptive_boost(&word, prev_word);
+                            candidates.push(Candidate::new(
+                                text,
+                                5000.0 + base_score + adaptive,
+                                CandidateType::English,
+                                Some("英".to_string()),
+                                target_start,
+                                target_end,
+                            ));
+                        }
+                    }
+                }
+            }
         }
 
         // 2. 自訂辭典英文鍵值匹配
@@ -1269,7 +1369,12 @@ impl DualPathDecoder {
         let has_trimmed_dual_track = decoded.is_valid
             && self.raw_buffer != raw_trimmed
             && candidates.iter().any(|c| c.text == raw_trimmed);
-        if !has_exact_raw && !has_trimmed_dual_track {
+        let has_mixed_tail_candidates = decoded.is_valid
+            && decoded.has_english_tail
+            && target_end > target_start
+            && target_start >= decoded.resolved_len
+            && !candidates.is_empty();
+        if !has_exact_raw && !has_trimmed_dual_track && !has_mixed_tail_candidates {
             let fallback_score = if has_uppercase {
                 5000.0
             } else if !decoded.is_valid

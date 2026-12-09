@@ -1426,4 +1426,66 @@ mod tests {
             assert!(!snap.should_space_act_as_tone);
         }
     }
+
+    #[test]
+    fn test_mixed_english_tail_candidates_and_selection() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 1. 「我想吃pizza」(ji3vu;3t pizza)：候選列應針對句尾英文提供 pizza / Pizza / 補全詞 / PIZZA，
+        //    不得只顯示整串原始按鍵 "ji3vu;3t pizza"，且選取 Pizza 後行內組字應變為「我想吃Pizza」
+        for ch in "ji3vu;3t pizza".chars() {
+            dec.push_char(ch);
+        }
+        let snap = dec.get_composition_snapshot(10);
+        assert_eq!(snap.preedit, "我想吃pizza");
+        assert_eq!(snap.candidates.first().map(|c| c.text.as_str()), Some("pizza"));
+        assert!(snap.candidates[0].span_end > snap.candidates[0].span_start);
+        assert!(
+            !snap.candidates.iter().any(|c| c.text == "ji3vu;3t pizza"),
+            "raw keystroke dump must not appear in mixed-tail candidates: {:?}",
+            snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        let title_idx = snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "Pizza" && c.candidate_type == CandidateType::English)
+            .expect("expected 'Pizza' candidate for 我想吃pizza");
+        assert!(snap.candidates.iter().any(|c| c.text == "PIZZA"));
+        assert!(dec.apply_candidate_selection(title_idx).is_some());
+        assert_eq!(dec.get_preedit_string(), "我想吃Pizza");
+
+        // 2. 「這是app」(5k4g4app)：候選應包含 app / App / apple，選取 apple 後應變「這是apple」
+        dec.clear();
+        for ch in "5k4g4app".chars() {
+            dec.push_char(ch);
+        }
+        let snap_app = dec.get_composition_snapshot(10);
+        assert_eq!(snap_app.preedit, "這是app");
+        assert_eq!(snap_app.candidates[0].text, "app");
+        assert!(!snap_app.candidates.iter().any(|c| c.text == "5k4g4app"));
+        let apple_idx = snap_app
+            .candidates
+            .iter()
+            .position(|c| c.text == "apple")
+            .expect("expected 'apple' completion candidate for 這是app");
+        assert!(dec.apply_candidate_selection(apple_idx).is_some());
+        assert_eq!(dec.get_preedit_string(), "這是apple");
+
+        // 3. 「我i think」(ji3i think)：回溯翻正的句尾英文候選應提供 "i think" / "I think"，選後變「我I think」
+        dec.clear();
+        for ch in "ji3i think".chars() {
+            dec.push_char(ch);
+        }
+        let snap_think = dec.get_composition_snapshot(10);
+        assert_eq!(snap_think.preedit, "我i think");
+        assert_eq!(snap_think.candidates[0].text, "i think");
+        let cap_think_idx = snap_think
+            .candidates
+            .iter()
+            .position(|c| c.text == "I think")
+            .expect("expected 'I think' candidate for 我i think");
+        assert!(dec.apply_candidate_selection(cap_think_idx).is_some());
+        assert_eq!(dec.get_preedit_string(), "我I think");
+    }
 }
