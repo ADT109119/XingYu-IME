@@ -1241,8 +1241,8 @@ mod tests {
         let mut dec = DualPathDecoder::new();
         dec.user_db = UserAdaptiveDb::in_memory().unwrap();
 
-        // 1. i think / i am / a book / up to / ai model / 單字母+英文詞 等連打：
-        //    前段空白結尾短詞應回溯翻正為英文，不出現「喔think」「ㄇbook」「ㄏcode」「吃shirt」「一know」
+        // 1. i think / i am / a book / up to / ai model / ui design 等連打：
+        //    前段空白結尾短詞應回溯翻正為英文，不出現「喔think」「ㄇbook」
         for phrase in [
             "i think",
             "i am",
@@ -1255,13 +1255,6 @@ mod tests {
             "up to",
             "ai model",
             "ui design",
-            "c code",
-            "x axis",
-            "y axis",
-            "z index",
-            "t shirt",
-            "k pop",
-            "u know",
         ] {
             dec.clear();
             for ch in phrase.chars() {
@@ -1294,8 +1287,12 @@ mod tests {
         assert_eq!(mixed.preedit, "我i think");
         assert!(!mixed.should_space_act_as_tone);
 
-        // 3. 安全邊界：非英文的空白結尾中文（他good / 今good）與「喔對了」不受回溯影響
+        // 3. 安全邊界：常用一聲單字接英文（吃 pizza / 一 apple / 我想吃 pizza / 師 good / 他 good / 今 good）與「喔對了」不得被誤翻成英文
         for (keys, expected) in [
+            ("t pizza", "吃pizza"),
+            ("u apple", "一apple"),
+            ("ji3vu;3t pizza", "我想吃pizza"),
+            ("g good", "師good"),
             ("w8 good", "他good"),
             ("rup good", "今good"),
             ("i 2jo4xk7", "喔對了"),
@@ -1308,7 +1305,55 @@ mod tests {
             assert_eq!(dec.get_preedit_string(), expected, "failed for '{}'", keys);
         }
 
-        // 4. 單字母 'a'（無對應一聲漢字、英文滿分冠詞）預設優先英文，且候選保留 [注] ㄇ；
+        // 4. 回溯翻正後的英文短語仍應正常提供行內幽靈補字與 Tab 補全（如 "i app" -> "i apple"、"i comp" -> "i computer"、"我i app" -> "我i apple"）
+        for (keys, expected_ghost, expected_after_tab) in [
+            ("i app", "le", "i apple"),
+            ("i comp", "uter", "i computer"),
+            ("ji3i app", "le", "我i apple"),
+        ] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(
+                snap.english_ghost, expected_ghost,
+                "expected ghost '{}' for '{}', got '{}'",
+                expected_ghost, keys, snap.english_ghost
+            );
+            assert!(dec.accept_english_ghost(), "Tab accept failed for '{}'", keys);
+            assert_eq!(
+                dec.get_preedit_string(),
+                expected_after_tab,
+                "post-Tab preedit mismatch for '{}'",
+                keys
+            );
+        }
+
+        // 5. 空白結尾單音節雙軌候選（ui / i / up / ai ）不得重複出現帶尾端空白的重複 `[英]` 項目
+        for (keys, trimmed_en) in [("ui ", "ui"), ("i ", "i"), ("up ", "up"), ("ai ", "ai")] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(20);
+            assert!(
+                snap.candidates
+                    .iter()
+                    .any(|c| c.text == trimmed_en && c.candidate_type == CandidateType::English),
+                "expected trimmed English '{}' in candidates for '{}'",
+                trimmed_en,
+                keys
+            );
+            assert!(
+                !snap.candidates.iter().any(|c| c.text == keys),
+                "trailing-space duplicate '{}' must not appear in candidates: {:?}",
+                keys,
+                snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 6. 單字母 'a'（無對應一聲漢字、英文滿分冠詞）預設優先英文，且候選保留 [注] ㄇ；
         //    拼字 a8 / a83 / ai 不受影響，其他聲母注音文 c / c c 亦維持原樣
         dec.clear();
         dec.push_char('a');

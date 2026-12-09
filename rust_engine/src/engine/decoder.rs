@@ -765,15 +765,32 @@ impl DualPathDecoder {
         self.cursor_byte = None;
         self.is_editing_mid_syllable = false;
 
-        if token_start == 0 {
+        if token_start == 0 || (!decoded.is_valid && decoded.segments.is_empty()) {
             self.user_overrides.clear();
         } else {
+            let tail_start_syl = if decoded.has_english_tail && decoded.resolved_len < prefix_syls {
+                decoded.resolved_len
+            } else {
+                prefix_syls
+            };
+            let override_text = if tail_start_syl < prefix_syls {
+                let start_b = decoded
+                    .syllables
+                    .get(tail_start_syl)
+                    .map_or(token_start, |s| s.raw_start);
+                self.raw_buffer
+                    .get(start_b..)
+                    .unwrap_or(&full_match)
+                    .to_string()
+            } else {
+                full_match
+            };
             let (new_syls, _) = self.parse_zhuyin_segments(&self.raw_buffer);
             let new_end = new_syls.len();
-            self.user_overrides.retain(|(_, e, _)| *e <= prefix_syls);
-            if new_end > prefix_syls {
+            self.user_overrides.retain(|(_, e, _)| *e <= tail_start_syl);
+            if new_end > tail_start_syl {
                 self.user_overrides
-                    .push((prefix_syls, new_end, full_match));
+                    .push((tail_start_syl, new_end, override_text));
             }
         }
         true
@@ -807,20 +824,25 @@ impl DualPathDecoder {
                 return None;
             }
         } else {
-            // 混打句尾英文（例如 "這是app"）：確保 trailing 英文字母不在已組詞的中文區段內，且包含無法組成注音的按鍵
+            // 混打句尾英文（例如 "這是app"）或回溯翻正後的英文短語（例如 "i app"、"我i app"）：
+            // 確保 trailing 英文字母不在已鎖定區段內，且屬於純英文短語、混打英文句尾或含無效注音按鍵
+            let whole_english_phrase = !decoded.is_valid && decoded.segments.is_empty();
             let tail_has_invalid = decoded.syllables.iter().any(|syl| {
                 syl.raw_end > token_start && !syl.is_valid
             });
-            let unresolved_tail = decoded
-                .syllables
-                .get(decoded.resolved_len)
-                .map_or(false, |syl| syl.raw_start >= token_start);
+            let in_english_tail = decoded.has_english_tail
+                && decoded
+                    .syllables
+                    .get(decoded.resolved_len)
+                    .map_or(false, |syl| syl.raw_start <= token_start);
             let token_is_inside_override = self.user_overrides.iter().any(|(s, e, _)| {
                 let end_b = decoded.syllables.get(e.saturating_sub(1)).map_or(0, |syl| syl.raw_end);
                 let start_b = decoded.syllables.get(*s).map_or(0, |syl| syl.raw_start);
                 token_start >= start_b && end_b >= self.raw_buffer.len()
             });
-            if token_is_inside_override || (!tail_has_invalid && !unresolved_tail) {
+            if token_is_inside_override
+                || (!whole_english_phrase && !in_english_tail && !tail_has_invalid)
+            {
                 return None;
             }
         }
@@ -1242,7 +1264,12 @@ impl DualPathDecoder {
             ));
         }
 
-        if !candidates.iter().any(|c| c.text == self.raw_buffer) {
+        let raw_trimmed = self.raw_buffer.trim_end_matches(' ');
+        let has_exact_raw = candidates.iter().any(|c| c.text == self.raw_buffer);
+        let has_trimmed_dual_track = decoded.is_valid
+            && self.raw_buffer != raw_trimmed
+            && candidates.iter().any(|c| c.text == raw_trimmed);
+        if !has_exact_raw && !has_trimmed_dual_track {
             let fallback_score = if has_uppercase {
                 5000.0
             } else if !decoded.is_valid
@@ -2195,9 +2222,14 @@ impl DualPathDecoder {
                                 break;
                             }
                             let prev_word_lower = prev_raw.trim_end_matches(' ').to_ascii_lowercase();
+                            let prev_zy = prev_syl.to_canonical_string();
                             if mixed_lang::is_retrospective_english_prefix_word(
                                 &prev_word_lower,
+                                prev_idx,
+                                &prev_zy,
                                 &self.english_lexicon,
+                                &self.chinese_lexicon,
+                                &self.custom_dict,
                             ) {
                                 eng_start = prev_idx;
                             } else {

@@ -43,13 +43,31 @@ pub fn is_high_freq_or_known_short_english(lower: &str, english_lexicon: &Prefix
         .map_or(false, |(_, score)| *score >= HIGH_FREQ_ENGLISH_EXACT_THRESHOLD)
 }
 
-/// 判斷前一個以空白結尾的詞是否可於「緊接確定英文單字」時回溯翻正為英文
-/// （包含任意單一英文字母如 i/a/c/x/y/z/t/k/u，以及高頻英文詞如 up/ai/ui）
-pub fn is_retrospective_english_prefix_word(lower: &str, english_lexicon: &PrefixTrie) -> bool {
+/// 判斷前一個以空白結尾的詞是否可於「緊接確定英文單字」時回溯翻正為英文：
+/// - 單字母僅限真正英文單詞 `"i"` / `"a"`（避免 `t `(吃)、`u `(一)、`g `(師) 等常用一聲單字在 `吃 pizza`、`一 apple` 時被誤翻成英文）
+/// - 2～6 字母英文詞僅於「該音節無常用一聲中文字」，或「位於句首且屬高歧義短英文 (`ai`/`ui`/`up`)」時回溯，
+///   保護句中常用一聲中文字不被後續英文單字誤翻
+pub fn is_retrospective_english_prefix_word(
+    lower: &str,
+    prev_idx: usize,
+    prev_zy: &str,
+    english_lexicon: &PrefixTrie,
+    chinese_lexicon: &PrefixTrie,
+    custom_dict: &CustomDictionary,
+) -> bool {
     if lower.is_empty() || lower.len() > 6 || !lower.chars().all(|c| c.is_ascii_alphabetic()) {
         return false;
     }
-    lower.len() == 1 || is_dual_track_english_word(lower, english_lexicon)
+    if lower.len() == 1 {
+        return matches!(lower, "i" | "a");
+    }
+    if !is_dual_track_english_word(lower, english_lexicon) {
+        return false;
+    }
+    if prev_idx == 0 && matches!(lower, "ai" | "ui" | "up") {
+        return true;
+    }
+    !has_strong_first_tone_chinese(prev_zy, chinese_lexicon, custom_dict)
 }
 
 /// 判斷短 ASCII 字串是否具備雙軌候選（在中文候選第 1 頁保底顯示 `[英]` 項目）的資格
