@@ -1,3 +1,4 @@
+use crate::engine::FirstToneMode;
 use crate::engine::user_db::UserAdaptiveDb;
 use crate::engine::DualPathDecoder;
 use std::ffi::{CStr, CString};
@@ -370,6 +371,27 @@ pub extern "C" fn smart_ime_clear_learning_db(engine: *mut DualPathDecoder) -> b
         let engine = unsafe { &mut *engine };
         engine.user_db.clear_all().is_ok()
     })
+}
+
+#[no_mangle]
+pub extern "C" fn smart_ime_set_mixed_typing_enabled(
+    engine: *mut DualPathDecoder,
+    enabled: bool,
+) {
+    if engine.is_null() {
+        return;
+    }
+    let engine = unsafe { &mut *engine };
+    engine.set_mixed_typing_enabled(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn smart_ime_set_first_tone_mode(engine: *mut DualPathDecoder, mode: u8) {
+    if engine.is_null() {
+        return;
+    }
+    let engine = unsafe { &mut *engine };
+    engine.set_first_tone_mode(FirstToneMode::from_u8(mode));
 }
 
 #[no_mangle]

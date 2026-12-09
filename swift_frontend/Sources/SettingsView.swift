@@ -75,6 +75,12 @@ public struct SettingsView: View {
                 .pickerStyle(.menu)
 
                 Toggle("啟用中英混打 (智慧判斷英文單字與 Tab 補字)", isOn: $settingsModel.enableMixedTyping)
+                Picker("一聲（空白鍵）結算模式", selection: $settingsModel.firstToneMode) {
+                    Text("智慧共存（預設：兼顧短英文與連續組字）").tag("smart")
+                    Text("嚴格一聲（未按空白鍵不提前轉中文）").tag("strict")
+                    Text("自動省略一聲（傳統免按空白連續打字）").tag("auto_omit")
+                }
+                .pickerStyle(.menu)
                 Toggle("單按 Shift 鍵切換「中英混打 (中)」與「純英文 (A)」模式", isOn: $settingsModel.shiftToggleMode)
                 Toggle("在選單列顯示「中 / A」即時狀態圖示", isOn: $settingsModel.showMenuBarStatusIcon)
                 Toggle("按住 Shift + 英文直接輸出大寫 (不觸發選字)", isOn: $settingsModel.shiftToEnglish)

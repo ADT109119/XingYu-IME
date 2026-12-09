@@ -11,6 +11,27 @@ static BUILTIN_CHINESE_LEXICON: Lazy<Arc<PrefixTrie>> =
 static BUILTIN_ENGLISH_LEXICON: Lazy<Arc<PrefixTrie>> =
     Lazy::new(|| Arc::new(BuiltinLexicon::build_english_lexicon()));
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirstToneMode {
+    /// 智慧共存（預設）：兼顧免空白連續中文詞組與中英混打
+    #[default]
+    Smart = 0,
+    /// 嚴格一聲：未按明確聲調鍵（含空白鍵）的音節不提前結算為一聲中文字
+    Strict = 1,
+    /// 傳統免按一聲：維持最積極的連續中文組字
+    AutoOmit = 2,
+}
+
+impl FirstToneMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Strict,
+            2 => Self::AutoOmit,
+            _ => Self::Smart,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CandidateType {
     Custom,
@@ -214,6 +235,10 @@ pub struct DualPathDecoder {
     cursor_byte: Option<usize>,
     /// 是否正在句中游標處鍵入尚未閉合的注音音節
     is_editing_mid_syllable: bool,
+    /// 是否啟用中英混打自動判定與英文補全
+    mixed_typing_enabled: bool,
+    /// 一聲（未標調音節）結算模式
+    first_tone_mode: FirstToneMode,
 }
 
 impl DualPathDecoder {
@@ -229,7 +254,25 @@ impl DualPathDecoder {
             user_overrides: Vec::new(),
             cursor_byte: None,
             is_editing_mid_syllable: false,
+            mixed_typing_enabled: true,
+            first_tone_mode: FirstToneMode::Smart,
         }
+    }
+
+    pub fn set_mixed_typing_enabled(&mut self, enabled: bool) {
+        self.mixed_typing_enabled = enabled;
+    }
+
+    pub fn is_mixed_typing_enabled(&self) -> bool {
+        self.mixed_typing_enabled
+    }
+
+    pub fn set_first_tone_mode(&mut self, mode: FirstToneMode) {
+        self.first_tone_mode = mode;
+    }
+
+    pub fn first_tone_mode(&self) -> FirstToneMode {
+        self.first_tone_mode
     }
 
     /// 設定鍵盤配置
@@ -782,7 +825,7 @@ impl DualPathDecoder {
         decoded: &SentenceDecodeResult,
         top_is_english: bool,
     ) -> Option<(usize, String, String)> {
-        if self.cursor_byte.is_some() || self.raw_buffer.is_empty() {
+        if !self.mixed_typing_enabled || self.cursor_byte.is_some() || self.raw_buffer.is_empty() {
             return None;
         }
 
@@ -1123,46 +1166,48 @@ impl DualPathDecoder {
         }
 
         // 3. 英文路徑解碼（中英混打核心）
-        let english_matches = self.english_lexicon.find_prefix(&raw_lower, limit);
-        for (word, base_score) in english_matches {
-            let mut score = base_score;
+        if self.mixed_typing_enabled || !decoded.is_valid || has_uppercase {
+            let english_matches = self.english_lexicon.find_prefix(&raw_lower, limit);
+            for (word, base_score) in english_matches {
+                let mut score = base_score;
 
-            if has_uppercase {
-                score += 4000.0;
-            } else if starts_with_uppercase {
-                score += 3000.0;
-            }
-
-            if !decoded.is_valid {
-                score += 3000.0;
-            }
-
-            if word == raw_lower {
-                score += 1200.0;
-            }
-
-            let adaptive_boost = self.user_db.get_adaptive_boost(&word, prev_word);
-            score += adaptive_boost;
-
-            let display_text = if starts_with_uppercase {
-                let mut c = word.chars();
-                match c.next() {
-                    None => String::new(),
-                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                if has_uppercase {
+                    score += 4000.0;
+                } else if starts_with_uppercase {
+                    score += 3000.0;
                 }
-            } else {
-                word
-            };
 
-            if !candidates.iter().any(|c| c.text == display_text) {
-                candidates.push(Candidate::new(
-                    display_text,
-                    score,
-                    CandidateType::English,
-                    Some("英".to_string()),
-                    0,
-                    0,
-                ));
+                if !decoded.is_valid {
+                    score += 3000.0;
+                }
+
+                if word == raw_lower {
+                    score += 1200.0;
+                }
+
+                let adaptive_boost = self.user_db.get_adaptive_boost(&word, prev_word);
+                score += adaptive_boost;
+
+                let display_text = if starts_with_uppercase {
+                    let mut c = word.chars();
+                    match c.next() {
+                        None => String::new(),
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    }
+                } else {
+                    word
+                };
+
+                if !candidates.iter().any(|c| c.text == display_text) {
+                    candidates.push(Candidate::new(
+                        display_text,
+                        score,
+                        CandidateType::English,
+                        Some("英".to_string()),
+                        0,
+                        0,
+                    ));
+                }
             }
         }
 
@@ -1898,7 +1943,8 @@ impl DualPathDecoder {
         }
 
         // 若輸入為 >= 3 字元的純英文字母（可含尾端標點符號）且無任何聲調、無多音節中文詞組，且未手動覆寫區段，判定為英文優先
-        if self.user_overrides.is_empty()
+        if self.mixed_typing_enabled
+            && self.user_overrides.is_empty()
             && !syllables.iter().any(|s| !s.is_punctuation && s.has_explicit_tone)
         {
             let non_punct_end = syllables
@@ -1962,7 +2008,7 @@ impl DualPathDecoder {
         };
 
         // 檢查是否處於「中英混打句尾英文」：最後一個明確聲調/覆寫之後是 >= 3 字元的純英文字母、無任何多音節中文詞組且命中英文詞庫
-        let mixed_english_tail_syl = if cursor_syl_idx.is_none() && n >= 2 {
+        let mixed_english_tail_syl = if self.mixed_typing_enabled && cursor_syl_idx.is_none() && n >= 2 {
             let last_boundary = (0..n)
                 .rev()
                 .find(|&idx| {
@@ -2025,6 +2071,27 @@ impl DualPathDecoder {
             .unwrap_or(0);
         let resolved_len = if let Some(tail_syl) = mixed_english_tail_syl {
             tail_syl
+        } else if self.first_tone_mode == FirstToneMode::Strict {
+            // 嚴格一聲模式：僅結算至最後一個已明確標調、標點、非法或已鎖定覆寫的音節，不提前將未標調尾段自動轉為一聲中文
+            if last_has_tone
+                || last_is_invalid
+                || syllables[n - 1].is_punctuation
+                || has_override_at_end
+                || (cursor_syl_idx.is_some() && unclosed_mid_syl != Some(n - 1))
+            {
+                n
+            } else {
+                let last_explicit = (0..n)
+                    .rev()
+                    .find(|&idx| {
+                        syllables[idx].has_explicit_tone
+                            || !syllables[idx].is_valid
+                            || syllables[idx].is_punctuation
+                    })
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0);
+                last_explicit.max(max_override_end).min(n)
+            }
         } else if last_has_tone
             || last_is_invalid
             || has_multi_phrase_ending

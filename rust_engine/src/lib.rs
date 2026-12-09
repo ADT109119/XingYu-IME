@@ -4,7 +4,7 @@ pub mod keyboard;
 pub mod lexicon;
 pub mod phonetics;
 
-pub use engine::{Candidate, CandidateType, DualPathDecoder, UserAdaptiveDb};
+pub use engine::{Candidate, CandidateType, DualPathDecoder, FirstToneMode, UserAdaptiveDb};
 pub use keyboard::{DaChenLayout, KeyboardLayout, LayoutType};
 pub use lexicon::CustomDictionary;
 
@@ -1067,5 +1067,57 @@ mod tests {
             dec.push_char(ch);
         }
         assert_eq!(dec.get_preedit_string(), "hello!");
+    }
+
+    #[test]
+    fn test_strict_first_tone_mode_waits_for_space() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+        dec.set_first_tone_mode(FirstToneMode::Strict);
+
+        // 1. 2u4u 在未按空白鍵前不搶先將 u 轉為「一」（2u4 單字首選為「地」），按下空白鍵才成「第一」
+        for ch in "2u4u".chars() {
+            dec.push_char(ch);
+        }
+        let snap1 = dec.get_composition_snapshot(10);
+        assert_eq!(snap1.preedit, "地u");
+        assert!(snap1.should_space_act_as_tone);
+
+        dec.push_char(' ');
+        let snap1_done = dec.get_composition_snapshot(10);
+        assert_eq!(snap1_done.preedit, "第一");
+        assert!(!snap1_done.should_space_act_as_tone);
+
+        // 2. ji3i 在未按空白鍵前維持「我i」，按空白鍵才成「我喔」
+        dec.clear();
+        for ch in "ji3i".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "我i");
+        assert!(dec.get_composition_snapshot(10).should_space_act_as_tone);
+        dec.push_char(' ');
+        assert_eq!(dec.get_preedit_string(), "我喔");
+
+        // 3. 每個一聲明確按空白鍵仍可流暢組成整句：ji3rup wu0  -> 我今天
+        dec.clear();
+        for ch in "ji3rup wu0 ".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "我今天");
+    }
+
+    #[test]
+    fn test_disable_mixed_typing_keeps_chinese_priority() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+        dec.set_mixed_typing_enabled(false);
+
+        for ch in "good".chars() {
+            dec.push_char(ch);
+        }
+        let snap = dec.get_composition_snapshot(10);
+        assert!(snap.is_valid_zhuyin);
+        assert!(snap.should_space_act_as_tone);
+        assert_eq!(snap.english_ghost, "");
     }
 }
