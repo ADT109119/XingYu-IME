@@ -1068,4 +1068,424 @@ mod tests {
         }
         assert_eq!(dec.get_preedit_string(), "hello!");
     }
+
+    #[test]
+    fn test_short_two_letter_english_words_and_acronyms() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 常見 2 字母英文與開發縮寫不應被拆成一聲中文（例如 in -> 喔n、ok -> 誒k）
+        for word in [
+            "ok", "in", "is", "it", "if", "id", "ip", "io", "on", "or", "of", "at", "as", "an",
+            "am", "be", "by", "me", "my", "he", "we", "us", "os", "pr", "ci", "cd", "db", "js",
+            "ts", "py", "vs", "pc", "tv", "ux",
+        ] {
+            dec.clear();
+            for ch in word.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(snap.preedit, word, "short English '{}' turned into '{}'", word, snap.preedit);
+            assert!(
+                !snap.should_space_act_as_tone,
+                "Space should commit '{}' as English instead of 1st tone",
+                word
+            );
+            assert_eq!(
+                snap.candidates.first().map(|c| c.text.as_str()),
+                Some(word),
+                "top candidate for '{}' should be itself, got {:?}",
+                word,
+                snap.candidates.first().map(|c| &c.text)
+            );
+            assert_eq!(snap.candidates[0].candidate_type, CandidateType::English);
+            assert_eq!(snap.english_ghost, "", "2-letter exact '{}' should not show ghost", word);
+        }
+    }
+
+    #[test]
+    fn test_short_english_without_common_first_tone_coexists_with_toned_chinese() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // go / do / so / to / no / hi 在未標調時應優先為英文（按空白鍵直接送出英文）
+        for word in ["go", "do", "so", "to", "no", "hi"] {
+            dec.clear();
+            for ch in word.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(snap.preedit, word, "preedit mismatch for '{}'", word);
+            assert!(!snap.should_space_act_as_tone, "Space must commit '{}' as English", word);
+            assert_eq!(snap.candidates.first().map(|c| c.text.as_str()), Some(word));
+        }
+
+        // 但接上聲調鍵時仍無縫轉為中文：go6 -> 誰、so4 -> 內
+        dec.clear();
+        for ch in "go6".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "誰");
+
+        dec.clear();
+        for ch in "so4".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "內");
+    }
+
+    #[test]
+    fn test_mixed_sentence_with_two_letter_english_tail() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        for (keys, expected) in [
+            ("5k4g4ok", "這是ok"),
+            ("5k4g4pr", "這是pr"),
+            ("ji3in", "我in"),
+            ("ji3go", "我go"),
+        ] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(snap.preedit, expected, "mixed tail failed for '{}'", keys);
+            assert!(
+                !snap.should_space_act_as_tone,
+                "Space should commit mixed English tail '{}' instead of acting as 1st tone",
+                keys
+            );
+        }
+
+        // 句尾接聲調仍正常轉中文：ji3go6 -> 我誰
+        dec.clear();
+        for ch in "ji3go6".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "我誰");
+    }
+
+    #[test]
+    fn test_first_tone_o_duile_and_dual_track_after_english() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 1. 即使剛送出英文單字（如 ok / hello），單按 'i' 仍必須正常走一聲注音「喔」，不可鎖死成英文
+        dec.commit_text("ok ");
+
+        dec.push_char('i');
+        let snap_i = dec.get_composition_snapshot(10);
+        assert!(snap_i.should_space_act_as_tone);
+        dec.push_char(' ');
+        let snap_i_space = dec.get_composition_snapshot(10);
+        assert_eq!(snap_i_space.preedit, "喔");
+        // 第 1 頁候選同時保底提供 [英] "i"，兼顧雙軌共存
+        assert!(
+            snap_i_space
+                .candidates
+                .iter()
+                .take(5)
+                .any(|c| c.text == "i" && c.candidate_type == CandidateType::English),
+            "expected [英] 'i' on page 1 candidates: {:?}",
+            snap_i_space
+                .candidates
+                .iter()
+                .take(6)
+                .map(|c| (&c.text, &c.candidate_type))
+                .collect::<Vec<_>>()
+        );
+
+        // 2. 「喔對了」無論加不加空白鍵（i 2jo4xk7 或 i2jo4xk7），即使剛打完英文也必須流暢打出「喔對了」
+        for seq in ["i 2jo4xk7", "i2jo4xk7"] {
+            dec.clear();
+            dec.commit_text("hello ");
+            for ch in seq.chars() {
+                dec.push_char(ch);
+            }
+            assert_eq!(
+                dec.get_preedit_string(),
+                "喔對了",
+                "failed typing '喔對了' via '{}' after English commit",
+                seq
+            );
+        }
+
+        // 3. 單韻母一聲後直接接新聲母+韻母（如 i18 = 喔八）不應誤併成 ㄅㄛ
+        dec.clear();
+        for ch in "i18 ".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "喔八");
+
+        // 4. 常用一聲單音節中文（up -> 因、ai -> 摸）在剛打完英文後依然可正常打出中文，且第 1 頁保底 [英]
+        dec.clear();
+        dec.commit_text("hello ");
+        for (keys, expected_zh, eng_key) in [("up ", "因", "up"), ("ai ", "摸", "ai")] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(snap.preedit, expected_zh);
+            assert!(snap
+                .candidates
+                .iter()
+                .take(5)
+                .any(|c| c.text == eng_key && c.candidate_type == CandidateType::English));
+        }
+    }
+
+    #[test]
+    fn test_retrospective_english_phrase_redecode() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 1. i think / i am / a book / up to / ai model / ui design 等連打：
+        //    前段空白結尾短詞應回溯翻正為英文，不出現「喔think」「ㄇbook」
+        for phrase in [
+            "i think",
+            "i am",
+            "i know",
+            "i want",
+            "i vscode",
+            "a book",
+            "a test",
+            "a pr",
+            "up to",
+            "ai model",
+            "ui design",
+        ] {
+            dec.clear();
+            for ch in phrase.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(
+                snap.preedit, phrase,
+                "retrospective redecode failed for '{}', got '{}'",
+                phrase, snap.preedit
+            );
+            assert!(
+                !snap.should_space_act_as_tone,
+                "Space should commit '{}' as English",
+                phrase
+            );
+            assert_eq!(
+                snap.candidates.first().map(|c| c.text.as_str()),
+                Some(phrase)
+            );
+            assert_eq!(snap.candidates[0].candidate_type, CandidateType::English);
+        }
+
+        // 2. 中文句中銜接 "i think"（我i think）：只翻正緊接英文句尾的 "i "，保留前面已確定的「我」
+        dec.clear();
+        for ch in "ji3i think".chars() {
+            dec.push_char(ch);
+        }
+        let mixed = dec.get_composition_snapshot(10);
+        assert_eq!(mixed.preedit, "我i think");
+        assert!(!mixed.should_space_act_as_tone);
+
+        // 3. 安全邊界：常用一聲單字接英文（吃 pizza / 一 apple / 我想吃 pizza / 師 good / 他 good / 今 good）與「喔對了」不得被誤翻成英文
+        for (keys, expected) in [
+            ("t pizza", "吃pizza"),
+            ("u apple", "一apple"),
+            ("ji3vu;3t pizza", "我想吃pizza"),
+            ("g good", "師good"),
+            ("w8 good", "他good"),
+            ("rup good", "今good"),
+            ("i 2jo4xk7", "喔對了"),
+            ("i2jo4xk7", "喔對了"),
+        ] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            assert_eq!(dec.get_preedit_string(), expected, "failed for '{}'", keys);
+        }
+
+        // 4. 回溯翻正後的英文短語仍應正常提供行內幽靈補字與 Tab 補全（如 "i app" -> "i apple"、"i comp" -> "i computer"、"我i app" -> "我i apple"）
+        for (keys, expected_ghost, expected_after_tab) in [
+            ("i app", "le", "i apple"),
+            ("i comp", "uter", "i computer"),
+            ("ji3i app", "le", "我i apple"),
+        ] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(
+                snap.english_ghost, expected_ghost,
+                "expected ghost '{}' for '{}', got '{}'",
+                expected_ghost, keys, snap.english_ghost
+            );
+            assert!(dec.accept_english_ghost(), "Tab accept failed for '{}'", keys);
+            assert_eq!(
+                dec.get_preedit_string(),
+                expected_after_tab,
+                "post-Tab preedit mismatch for '{}'",
+                keys
+            );
+        }
+
+        // 5. 空白結尾單音節雙軌候選（ui / i / up / ai ）不得重複出現帶尾端空白的重複 `[英]` 項目
+        for (keys, trimmed_en) in [("ui ", "ui"), ("i ", "i"), ("up ", "up"), ("ai ", "ai")] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(20);
+            assert!(
+                snap.candidates
+                    .iter()
+                    .any(|c| c.text == trimmed_en && c.candidate_type == CandidateType::English),
+                "expected trimmed English '{}' in candidates for '{}'",
+                trimmed_en,
+                keys
+            );
+            assert!(
+                !snap.candidates.iter().any(|c| c.text == keys),
+                "trailing-space duplicate '{}' must not appear in candidates: {:?}",
+                keys,
+                snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 6. 單字母 'a'（無對應一聲漢字、英文滿分冠詞）預設優先英文，且候選保留 [注] ㄇ；
+        //    拼字 a8 / a83 / ai 不受影響，其他聲母注音文 c / c c 亦維持原樣
+        dec.clear();
+        dec.push_char('a');
+        let snap_a = dec.get_composition_snapshot(10);
+        assert_eq!(snap_a.preedit, "a");
+        assert!(!snap_a.should_space_act_as_tone);
+        assert_eq!(snap_a.candidates[0].text, "a");
+        assert_eq!(snap_a.candidates[0].candidate_type, CandidateType::English);
+        assert!(snap_a
+            .candidates
+            .iter()
+            .any(|c| c.text == "ㄇ" && c.annotation.as_deref() == Some("注")));
+
+        for (keys, expected) in [("a8 ", "媽"), ("a83", "馬"), ("c c ", "ㄏㄏ")] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            assert_eq!(dec.get_preedit_string(), expected, "failed for '{}'", keys);
+        }
+    }
+
+    #[test]
+    fn test_common_three_letter_english_and_tech_acronyms() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 常見 3 字母開發／英文單字不應誤轉成低頻或非正序中文（如 run->雞絲、key->咯吱、len->高斯、leg->高師、lag->貓屍、ill->喔凹凹、tty->吃吃y）
+        for word in [
+            "run", "key", "len", "leg", "lag", "urn", "ill", "tty", "npm", "cpu", "gpu", "llm",
+            "png", "jpg", "pdf", "min", "sql", "ide", "env", "dev", "del", "esc", "max", "int",
+            "str", "obj", "ref", "val", "mut", "vec", "dom", "api", "git", "mac", "ssh", "url",
+            "cli", "sdk", "ime",
+        ] {
+            dec.clear();
+            for ch in word.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(snap.preedit, word, "preedit failed for '{}'", word);
+            assert!(!snap.should_space_act_as_tone, "Space must commit '{}' as English", word);
+            assert_eq!(
+                snap.candidates.first().map(|c| c.text.as_str()),
+                Some(word),
+                "top candidate for '{}' should be exact match, got {:?}",
+                word,
+                snap.candidates.first().map(|c| &c.text)
+            );
+        }
+
+        // 明確加一聲空白鍵仍可正常打出「雞絲」(ru n )
+        dec.clear();
+        for ch in "ru n ".chars() {
+            dec.push_char(ch);
+        }
+        assert_eq!(dec.get_preedit_string(), "雞絲");
+
+        // 句尾混打 3 字母縮寫（這是llm / 這是pdf / 這是cpu）
+        for (keys, expected) in [
+            ("5k4g4llm", "這是llm"),
+            ("5k4g4pdf", "這是pdf"),
+            ("5k4g4cpu", "這是cpu"),
+        ] {
+            dec.clear();
+            for ch in keys.chars() {
+                dec.push_char(ch);
+            }
+            let snap = dec.get_composition_snapshot(10);
+            assert_eq!(snap.preedit, expected, "mixed 3-letter tail failed for '{}'", keys);
+            assert!(!snap.should_space_act_as_tone);
+        }
+    }
+
+    #[test]
+    fn test_mixed_english_tail_candidates_and_selection() {
+        let mut dec = DualPathDecoder::new();
+        dec.user_db = UserAdaptiveDb::in_memory().unwrap();
+
+        // 1. 「我想吃pizza」(ji3vu;3t pizza)：候選列應針對句尾英文提供 pizza / Pizza / 補全詞 / PIZZA，
+        //    不得只顯示整串原始按鍵 "ji3vu;3t pizza"，且選取 Pizza 後行內組字應變為「我想吃Pizza」
+        for ch in "ji3vu;3t pizza".chars() {
+            dec.push_char(ch);
+        }
+        let snap = dec.get_composition_snapshot(10);
+        assert_eq!(snap.preedit, "我想吃pizza");
+        assert_eq!(snap.candidates.first().map(|c| c.text.as_str()), Some("pizza"));
+        assert!(snap.candidates[0].span_end > snap.candidates[0].span_start);
+        assert!(
+            !snap.candidates.iter().any(|c| c.text == "ji3vu;3t pizza"),
+            "raw keystroke dump must not appear in mixed-tail candidates: {:?}",
+            snap.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        let title_idx = snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "Pizza" && c.candidate_type == CandidateType::English)
+            .expect("expected 'Pizza' candidate for 我想吃pizza");
+        assert!(snap.candidates.iter().any(|c| c.text == "PIZZA"));
+        assert!(dec.apply_candidate_selection(title_idx).is_some());
+        assert_eq!(dec.get_preedit_string(), "我想吃Pizza");
+
+        // 2. 「這是app」(5k4g4app)：候選應包含 app / App / apple，選取 apple 後應變「這是apple」
+        dec.clear();
+        for ch in "5k4g4app".chars() {
+            dec.push_char(ch);
+        }
+        let snap_app = dec.get_composition_snapshot(10);
+        assert_eq!(snap_app.preedit, "這是app");
+        assert_eq!(snap_app.candidates[0].text, "app");
+        assert!(!snap_app.candidates.iter().any(|c| c.text == "5k4g4app"));
+        let apple_idx = snap_app
+            .candidates
+            .iter()
+            .position(|c| c.text == "apple")
+            .expect("expected 'apple' completion candidate for 這是app");
+        assert!(dec.apply_candidate_selection(apple_idx).is_some());
+        assert_eq!(dec.get_preedit_string(), "這是apple");
+
+        // 3. 「我i think」(ji3i think)：回溯翻正的句尾英文候選應提供 "i think" / "I think"，選後變「我I think」
+        dec.clear();
+        for ch in "ji3i think".chars() {
+            dec.push_char(ch);
+        }
+        let snap_think = dec.get_composition_snapshot(10);
+        assert_eq!(snap_think.preedit, "我i think");
+        assert_eq!(snap_think.candidates[0].text, "i think");
+        let cap_think_idx = snap_think
+            .candidates
+            .iter()
+            .position(|c| c.text == "I think")
+            .expect("expected 'I think' candidate for 我i think");
+        assert!(dec.apply_candidate_selection(cap_think_idx).is_some());
+        assert_eq!(dec.get_preedit_string(), "我I think");
+    }
 }
